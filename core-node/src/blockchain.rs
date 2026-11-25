@@ -232,6 +232,58 @@ impl Blockchain {
 		deposits.saturating_sub(withdrawn)
 	}
 
+	// Les dépôts L1 → L2 d'un L2 jusqu'au bloc `up_to` inclus, dans l'ordre de la chaîne (bloc, puis position) :
+	// le k-ième est LA sortie que le séquenceur doit créer par l'étape Deposit{k}. Même filtre que bridge_reserve.
+	pub fn l2_deposits(&self, l2_name: &str, up_to: u64) -> Vec<TransactionOutput> {
+		let official_bridge_address = format!("BRIDGE_L2_{}", l2_name);
+		let mut deposits = Vec::new();
+		for i in 0..=self.current_height.min(up_to) {
+			let Some(b) = self.get_block_by_height(i) else { continue };
+			for tx in &b.transactions {
+				let TransactionType::L2BridgeLock { l2_target_name, l2_receiver_pubkey } = &tx.tx_type else { continue };
+				let Some(o) = tx.outputs.first() else { continue };
+				if l2_target_name == l2_name && o.stealth_address == official_bridge_address {
+					let k = deposits.len() as u64;
+					deposits.push(TransactionOutput {
+						stealth_address: l2_receiver_pubkey.clone(),
+						kyber_capsule: crate::l2trace::deposit_id(l2_name, k),
+						aes_vault: String::new(),
+						amount: o.amount,
+					});
+				}
+			}
+		}
+		deposits
+	}
+
+	// Ce que la chaîne sait de l'ancrage #l2_height d'un L2, pour le juge des contestations,
+	// avec la hauteur du bloc L1 qui le contient. None : cet ancrage n'existe pas.
+	pub fn anchor_view(&self, l2_name: &str, l2_height: u64) -> Option<(u64, crate::l2fraud::AnchorView)> {
+		let mut prev: Option<(crate::l2tree::TreeRoot, u64)> = None; // (utxo_root, l1_height) de l'ancrage précédent
+		for i in 0..=self.current_height {
+			let Some(b) = self.get_block_by_height(i) else { continue };
+			for tx in &b.transactions {
+				let TransactionType::L2Anchor { l2_name: name, l2_height: h, l1_height, utxo_root, trace_root, unpeg, .. } = &tx.tx_type else { continue };
+				if name != l2_name { continue; }
+				if *h < l2_height { prev = Some((utxo_root.clone(), *l1_height)); continue; }
+				if *h > l2_height { return None; }
+				let (prev_utxo_root, prev_deposits) = match &prev {
+					Some((r, l1)) => (r.clone(), self.l2_deposits(l2_name, *l1).len() as u64),
+					None => (crate::l2tree::L2Tree::new().root(), 0),
+				};
+				return Some((i, crate::l2fraud::AnchorView {
+					utxo_root: utxo_root.clone(),
+					trace_root: trace_root.clone(),
+					prev_utxo_root,
+					prev_deposits,
+					deposit_count: self.l2_deposits(l2_name, *l1_height).len() as u64,
+					withdrawals: tx.outputs.iter().take(*unpeg as usize).cloned().collect(),
+				}));
+			}
+		}
+		None
+	}
+
 	// Règle ANCRAGE L2 unique : utilisée par validate, prepare, la mempool et la purge.
 	// 1 ancrage par L2 et par bloc, chaîné au précédent, retraits ≤ réserve, total 1:1 avec la réserve restante,
 	// signé par UNE feuille hypertree du séquenceur élu (brûlée via Transaction::one_time_keys).
@@ -1973,7 +2025,8 @@ mod l2_tests {
     use super::*;
     use crate::transaction::TransactionInput;
     use crate::l2tree::{L2Tree, TreeRoot};
-    use crate::l2trace::{deposit_id, trace_root, TraceBuilder, TraceRoot, EXIT_PREFIX};
+    use crate::l2trace::{deposit_id, trace_root, trace_path, TraceBuilder, TraceRoot, EXIT_PREFIX};
+    use crate::l2fraud::{judge, FraudProof, StepProof};
 
     fn tx(tx_type: TransactionType, inputs: Vec<TransactionInput>, outputs: Vec<TransactionOutput>) -> Transaction {
         Transaction { tx_type, inputs, outputs, fee: 0, wots_signature: None, public_key: String::new(), owners: vec![] }
@@ -2035,11 +2088,15 @@ mod l2_tests {
             vec![TransactionOutput { stealth_address: "BRIDGE_L2_WNS".into(), kyber_capsule: "depot_1".into(), aes_vault: "5".into(), amount: 5 }]);
         chain.push_block(&block(1, vec![stake(&r, "caution_1"), lock])).unwrap();
         assert_eq!(chain.bridge_reserve("WNS", 1), 5);
+        // Le L1 dicte la sortie du dépôt n°0 : à l'utilisateur, identifiant DEPOSIT_WNS_0, 5 Flames
+        let depots = chain.l2_deposits("WNS", 1);
+        assert_eq!(depots, vec![TransactionOutput { stealth_address: user_addr.clone(), kyber_capsule: deposit_id("WNS", 0), aes_vault: String::new(), amount: 5 }]);
+        assert!(chain.l2_deposits("WNS", 0).is_empty() && chain.l2_deposits("AUTRE", 1).is_empty());
 
-        // Maillon 1 : le dépôt entre dans l'arbre de l'argent
+        // Maillon 1 : le dépôt entre dans l'arbre de l'argent, tel que le L1 le dicte
         let mut tree = L2Tree::new();
         let mut b = TraceBuilder::new(&mut tree, 0);
-        b.deposit(TransactionOutput { stealth_address: user_addr.clone(), kyber_capsule: deposit_id("WNS", 0), aes_vault: String::new(), amount: 5 }).unwrap();
+        b.deposit(depots[0].clone()).unwrap();
         let (u1, t1) = (b.steps.last().unwrap().root_after.clone(), trace_root(&b.steps));
         drop(b);
 
@@ -2082,6 +2139,7 @@ mod l2_tests {
         let mut b = TraceBuilder::new(&mut tree, 1);
         b.tx(t).unwrap();
         let (u2, t2) = (b.steps.last().unwrap().root_after.clone(), trace_root(&b.steps));
+        let steps2 = b.steps.clone();
         drop(b);
         assert_eq!(u2.sum, 3);
 
@@ -2115,6 +2173,21 @@ mod l2_tests {
         let id = crate::transaction::unpeg_capsule("WNS", 2, 0);
         assert!(chain.immature_utxos(4).contains(&id));
         assert!(!chain.immature_utxos(3 + UNPEG_DELAY_BLOCKS).contains(&id));
+
+        // La vue du juge, lue dans la chaîne : l'ancrage honnête #2 ne peut être condamné sur aucun bord
+        let (at, view) = chain.anchor_view("WNS", 2).unwrap();
+        assert_eq!(at, 3);
+        assert_eq!((view.prev_utxo_root.clone(), view.prev_deposits, view.deposit_count), (u1.clone(), 1, 1));
+        assert_eq!(view.withdrawals.len(), 1);
+        let deps = chain.l2_deposits("WNS", chain.current_height);
+        let deposit_of = |k: u64| deps.get(k as usize).cloned();
+        let sp = StepProof { step: steps2[0].clone(), path: trace_path(&steps2, 0) };
+        for proof in [FraudProof::BadFirst { s: sp.clone() }, FraudProof::BadLast { s: sp.clone() }, FraudProof::BadExit { s: sp.clone(), j: 0 }] {
+            assert!(judge(&view, &proof, &deposit_of).is_err());
+        }
+        let (_, v1) = chain.anchor_view("WNS", 1).unwrap();
+        assert_eq!((v1.prev_utxo_root, v1.prev_deposits, v1.deposit_count), (L2Tree::new().root(), 0, 1));
+        assert!(chain.anchor_view("WNS", 3).is_none() && chain.anchor_view("AUTRE", 1).is_none());
 
         // Maillon 3 : rien n'a bougé → trace vide et arbre inchangé : accepté
         let vide = trace_root(&[]);

@@ -360,6 +360,9 @@ pub async fn start_api_server(
                 TransactionType::L2Anchor { l2_name, state_root, .. } => {
                     format!("L2Anchor {{ l2_name: \"{}\", state_root: \"{}...\" }}", l2_name, &state_root[0..15])
                 },
+                TransactionType::L2Challenge { l2_name, l2_height, reporter, .. } => {
+                    format!("L2Challenge {{ l2_name: \"{}\", l2_height: {}, reporter: \"{}…\" }}", l2_name, l2_height, reporter.get(0..16).unwrap_or(reporter))
+                },
                 _ => format!("{:?}", tx.tx_type),
             };
             println!("📥 [MEMPOOL] Transaction acceptée et propagée (type: {}, Frais: {} Flames)", tx_info, tx.fee);

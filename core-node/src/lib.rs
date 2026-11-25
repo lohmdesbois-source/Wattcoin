@@ -15,6 +15,7 @@ pub mod api;
 pub mod mixnet;
 pub mod l2tree;
 pub mod l2trace;
+pub mod l2fraud;
 
 
 pub type SharedPeers = Arc<Mutex<HashSet<String>>>; 

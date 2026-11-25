@@ -6,6 +6,9 @@ use wots::WotsSignature;
 /// Nombre maximal de sous-adresses dépensées dans UNE transaction (borne anti-DoS de la vérification)
 pub const MAX_OWNERS: usize = 16;
 
+/// Taille maximale d'une preuve de fraude révélée (une étape, ses témoins et ses chemins)
+pub const MAX_CHALLENGE_BYTES: usize = 8 * 1024 * 1024;
+
 
 // ==================== WNS (LAYER 2) ====================
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -96,6 +99,12 @@ pub enum TransactionType {
         l2_target_name: String,       // ex: "WNS"
         l2_receiver_pubkey: String,   // La clé WOTS+ de l'utilisateur sur le L2 WNS
     },
+    // CONTESTATION D'UN ANCRAGE L2, en deux temps (deux TX payées comme les autres) :
+    // 1. l'engagement c = l2fraud::commitment(preuve, dénonciateur) : la preuve reste cachée
+    L2ChallengeCommit { commitment: String },
+    // 2. la révélation, recevable seulement si son engagement est gravé dans un bloc ANTÉRIEUR :
+    //    personne ne peut recopier la preuve et toucher la prime. `proof` = l2fraud::FraudProof (bincode)
+    L2Challenge { l2_name: String, l2_height: u64, proof: Vec<u8>, reporter: String },
 }
 
 // L'Input
@@ -269,13 +278,32 @@ impl Transaction {
         }
         // Nom de L2 canonique (A-Z, 0-9, _) : "wns" et "WNS" ne peuvent pas être deux L2 sur le même pont
         let l2_name = match &self.tx_type {
-            TransactionType::L2Stake { l2_name, .. } | TransactionType::L2Unstake { l2_name } | TransactionType::L2Anchor { l2_name, .. } => Some(l2_name),
+            TransactionType::L2Stake { l2_name, .. } | TransactionType::L2Unstake { l2_name } | TransactionType::L2Anchor { l2_name, .. }
+            | TransactionType::L2Challenge { l2_name, .. } => Some(l2_name),
             TransactionType::L2BridgeLock { l2_target_name, .. } => Some(l2_target_name),
             _ => None,
         };
         if let Some(n) = l2_name {
             if n.is_empty() || n.len() > 32 || !n.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_') {
                 return reject("nom de L2 invalide (A-Z, 0-9, _ ; 32 caractères max).");
+            }
+        }
+        // Dépôt L1 → L2 : le destinataire est une adresse propriétaire <kyber>.<R> (sa sortie L2 lui appartiendra),
+        // jamais un retrait ni un R nu. Un destinataire que l'arbre refuse bloquerait le L2 : refusé dès l'entrée.
+        if let TransactionType::L2BridgeLock { l2_receiver_pubkey: r, .. } = &self.tx_type {
+            if !is_kyber_owner_address(r) || r.starts_with(crate::l2trace::EXIT_PREFIX) {
+                return reject("L2BridgeLock : destinataire attendu <kyber>.<R> (ni retrait, ni R nu).");
+            }
+        }
+        // Contestation L2 : l'engagement est un SHA-512 ; la révélation porte une preuve lisible et bornée,
+        // et une adresse <kyber>.<R> où verser la prime (un R nu la rendrait indépensable)
+        if let TransactionType::L2ChallengeCommit { commitment } = &self.tx_type {
+            if commitment.len() != 128 || hex::decode(commitment).is_err() { return reject("L2ChallengeCommit : engagement attendu (SHA-512, 128 hex)."); }
+        }
+        if let TransactionType::L2Challenge { proof, reporter, .. } = &self.tx_type {
+            if !is_kyber_owner_address(reporter) { return reject("L2Challenge : dénonciateur attendu <kyber>.<R>."); }
+            if proof.len() > MAX_CHALLENGE_BYTES || bincode::deserialize::<crate::l2fraud::FraudProof>(proof).is_err() {
+                return reject("L2Challenge : preuve illisible ou trop lourde.");
             }
         }
         // Retraits L2 → L1 : les `unpeg` premières sorties d'un ancrage. L'identifiant UNPEG_… leur est RÉSERVÉ
@@ -427,6 +455,11 @@ pub fn is_owner_address(addr: &str) -> bool {
     decode32(addr.rsplit('.').next().unwrap_or(addr)).is_some()
 }
 
+/// Adresse complète "<kyber>.<R_hex>" : clé Kyber non vide (le wallet retrouve sa sortie) et R valide (dépensable)
+pub fn is_kyber_owner_address(addr: &str) -> bool {
+    addr.len() <= 4096 && addr.rsplit_once('.').map_or(false, |(k, r)| !k.is_empty() && decode32(r).is_some())
+}
+
 #[cfg(test)]
 mod owner_tests {
     use super::*;
@@ -538,5 +571,65 @@ mod owner_tests {
             inputs: vec![], outputs: w, fee: 0, wots_signature: None, public_key: String::new(), owners: vec![],
         };
         assert_eq!(tx.one_time_keys(), vec![leaf]); // la feuille de l'ancrage part dans spent_key_images
+    }
+
+    #[test]
+    fn depot_vers_une_adresse_proprietaire() {
+        let lock = |receiver: &str| {
+            let mut k = wots::HyperKeys::new(&[7u8; 32], 0);
+            let mut tx = Transaction {
+                tx_type: TransactionType::L2BridgeLock { l2_target_name: "WNS".into(), l2_receiver_pubkey: receiver.into() },
+                inputs: vec![TransactionInput { utxo_id: "u0".into(), amount: 5, source_height: 0, owner_otp: String::new(), owner: 0 }],
+                outputs: vec![TransactionOutput { stealth_address: "BRIDGE_L2_WNS".into(), kyber_capsule: "depot".into(), aes_vault: "5".into(), amount: 5 }],
+                fee: 0, wots_signature: None, public_key: String::new(),
+                owners: vec![OwnerProof { root: hex::encode(k.root()), signature: None }] };
+            let msg = tx.hash_data();
+            tx.owners[0].signature = Some(k.sign(0, &msg, |_| false, |_| true).unwrap());
+            tx
+        };
+        let r = hex::encode([4u8; 32]);
+        assert!(lock(&format!("kyberB64.{}", r)).is_valid());
+        assert!(!lock(&r).is_valid());                              // R nu : indépensable sur le L2
+        assert!(!lock(&format!(".{}", r)).is_valid());              // clé Kyber vide
+        assert!(!lock(&format!("EXIT_kyberB64.{}", r)).is_valid()); // un dépôt n'est jamais un retrait
+        assert!(!lock("kyberB64.pas_une_racine").is_valid());
+    }
+
+    /// Une TX payée (1 input de 5, VRAIMENT signé) d'un type donné
+    fn paid(tx_type: TransactionType, outputs: Vec<TransactionOutput>, fee: u64) -> Transaction {
+        let mut k = wots::HyperKeys::new(&[7u8; 32], 0);
+        let mut tx = Transaction { tx_type,
+            inputs: vec![TransactionInput { utxo_id: "u0".into(), amount: 5, source_height: 0, owner_otp: String::new(), owner: 0 }],
+            outputs, fee, wots_signature: None, public_key: String::new(),
+            owners: vec![OwnerProof { root: hex::encode(k.root()), signature: None }] };
+        let msg = tx.hash_data();
+        tx.owners[0].signature = Some(k.sign(0, &msg, |_| false, |_| true).unwrap());
+        tx
+    }
+
+    #[test]
+    fn contestation_engagement_puis_revelation() {
+        let r = hex::encode([4u8; 32]);
+        let reporter = format!("kyberB64.{}", r);
+        let monnaie = TransactionOutput { stealth_address: reporter.clone(), kyber_capsule: "monnaie".into(), aes_vault: String::new(), amount: 4 };
+        let vide = crate::l2tree::L2Tree::new().root();
+        let proof = crate::l2fraud::FraudProof::BadFirst { s: crate::l2fraud::StepProof {
+            step: crate::l2trace::Step { index: 0, kind: crate::l2trace::StepKind::Deposit { k: 0, output: monnaie.clone() },
+                root_before: vide.clone(), root_after: vide, deposits_before: 0, exits_before: 0 },
+            path: vec![] } };
+        let bytes = bincode::serialize(&proof).unwrap();
+
+        // 1. Engagement : un SHA-512, payé comme toute transaction
+        let c = crate::l2fraud::commitment(&proof, &reporter);
+        assert!(paid(TransactionType::L2ChallengeCommit { commitment: c }, vec![monnaie.clone()], 1).is_valid());
+        assert!(!paid(TransactionType::L2ChallengeCommit { commitment: "abc".into() }, vec![monnaie.clone()], 1).is_valid());
+
+        // 2. Révélation : preuve lisible, dénonciateur <kyber>.<R>, L2 canonique, payée elle aussi
+        let reveal = |name: &str, reporter: &str, proof: Vec<u8>| paid(
+            TransactionType::L2Challenge { l2_name: name.into(), l2_height: 1, proof, reporter: reporter.into() }, vec![monnaie.clone()], 1);
+        assert!(reveal("WNS", &reporter, bytes.clone()).is_valid());
+        assert!(!reveal("WNS", &r, bytes.clone()).is_valid());          // R nu : la prime serait indépensable
+        assert!(!reveal("WNS", &reporter, vec![1, 2, 3]).is_valid());   // preuve illisible
+        assert!(!reveal("wns", &reporter, bytes.clone()).is_valid());   // nom de L2 non canonique
     }
 }
