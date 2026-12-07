@@ -8,8 +8,8 @@ use std::time::Duration;
 use serde::{Serialize, Deserialize};
 use rand::Rng;
 use once_cell::sync::Lazy;
-use crate::block::Block;
-use crate::blockchain::Blockchain;
+use crate::block::{Block, BlockHeader};
+use crate::blockchain::{Blockchain, BranchPlan, HeaderSync, MAX_BLOCKS_BATCH_BYTES, MAX_HEADERS_PER_MSG, MAX_PENDING_HEADERS};
 use crate::transaction::{Transaction, TransactionType};
 use crate::api::{Order, SharedPool};
 use crate::mixnet::OnionPacket;
@@ -58,6 +58,12 @@ pub enum P2PMessage {
     },
     // Annulation d'un ordre DEX : on transmet le jeton, chaque nœud recalcule l'id
     CancelOrder { token: String },
+    // 3c-4b-3b : synchro des en-têtes. Localisateurs → au plus MAX_HEADERS_PER_MSG en-têtes de la chaîne active du pair
+    GetHeaders { locators: Vec<String> },
+    Headers { headers: Vec<BlockHeader> },
+    // 3c-4c : corps de blocs par lots (≤ MAX_BLOCKS_BATCH_BYTES), après `from` sur la chaîne active du pair
+    GetBlocks { from: String },
+    Blocks { blocks: Vec<Block> },
 }
 
 // Le profil enregistré dans la base de données Sled
@@ -142,8 +148,8 @@ pub fn check_tx_admission(chain: &Blockchain, pool: &[Transaction], tx: &Transac
         chain.check_htlc_tx(tx, chain.current_height + 1, &mut std::collections::HashSet::new())?;
         if pool.iter().any(|m| htlc_key(m).as_ref() == Some(&k)) { return Err("❌ HTLC : règlement déjà en mempool".into()); }
     }
-    // 9. UNSTAKE : même règle que le consensus (seul le détenteur de la clé de retrait)
-    chain.check_unstake_tx(tx)?;
+    // 9. UNSTAKE : même règle que le consensus (seul le détenteur de la clé de retrait, et pas tant qu'il reste contestable)
+    chain.check_unstake_tx(tx, chain.current_height + 1, &mut std::collections::HashSet::new())?;
     // 9 bis. ANCRAGE L2 : même règle que le consensus (séquenceur élu, maillon suivant, total 1:1)
     //        + un seul ancrage par L2 en mempool
     if let TransactionType::L2Anchor { l2_name, .. } = &tx.tx_type {
@@ -152,6 +158,17 @@ pub fn check_tx_admission(chain: &Blockchain, pool: &[Transaction], tx: &Transac
         }
     }
     chain.check_anchor_tx(tx, &mut std::collections::HashSet::new())?;
+    // 9 bis-bis. DÉPÔT L2 (4a-1) : même règle que le consensus (jamais vers un L2 gelé)
+    chain.check_deposit_tx(tx, chain.current_height + 1)?;
+    // 9 bis-ter. SORTIE DE SECOURS (4a-2) : même règle que le consensus (L2 gelé, sortie prouvée, une seule fois)
+    chain.check_exit_tx(tx, chain.current_height + 1)?;
+    // 9 ter. CONTESTATION L2 : même règle que le consensus + une seule contestation par ancrage en mempool
+    if let TransactionType::L2Challenge { l2_name, l2_height, .. } = &tx.tx_type {
+        if pool.iter().any(|m| matches!(&m.tx_type, TransactionType::L2Challenge { l2_name: n, l2_height: h, .. } if n == l2_name && h == l2_height)) {
+            return Err("❌ CONTESTATION : cet ancrage est déjà contesté en mempool".into());
+        }
+    }
+    chain.check_challenge_tx(tx, chain.current_height + 1, &mut std::collections::HashSet::new())?;
     // 10. PROPRIÉTÉ : chaque input appartient au signataire (même règle que le consensus)
     chain.check_ownership(tx)?;
     Ok(())
@@ -165,6 +182,7 @@ pub fn purge_mempool(chain: &Blockchain, pool: &mut Vec<Transaction>) {
     let mut reserved: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut htlc_reserved = std::collections::HashSet::new();
     let mut anchored = std::collections::HashSet::new();
+    let mut challenged = std::collections::HashSet::new();
     let mut rounds = SHARE_ROUNDS.lock().unwrap();
     // Parts : on ne garde que le tour du bloc en cours (tip, incluses dans tip+1) et le suivant (tip+1)
     rounds.retain(|_, h| *h >= tip);
@@ -186,6 +204,18 @@ pub fn purge_mempool(chain: &Blockchain, pool: &mut Vec<Transaction>) {
             // 4 bis. Ancrage L2 : maillon dépassé, séquenceur plus élu, ou doublon pour ce L2 → dehors
             TransactionType::L2Anchor { .. } => {
                 if chain.check_anchor_tx(tx, &mut anchored).is_err() { return false; }
+            }
+            // 4 bis-bis. Dépôt L2 (4a-1) : vers un L2 désormais gelé → dehors
+            TransactionType::L2BridgeLock { .. } => {
+                if chain.check_deposit_tx(tx, tip + 1).is_err() { return false; }
+            }
+            // 4 bis-ter. Sortie de secours (4a-2) : plus recevable (déjà sortie, réserve…) → dehors
+            TransactionType::L2Exit { .. } => {
+                if chain.check_exit_tx(tx, tip + 1).is_err() { return false; }
+            }
+            // 4 ter. Contestation L2 : engagement absent, ancrage annulé, fenêtre close ou doublon → dehors
+            TransactionType::L2Challenge { .. } => {
+                if chain.check_challenge_tx(tx, tip + 1, &mut challenged).is_err() { return false; }
             }
             _ => {}
         }
@@ -252,42 +282,97 @@ pub fn apply_block_to_dex(dp: &mut Vec<Order>, block: &Block) {
     });
 }
 
-// Synchro L1 (rattrapage ou fork) + remise en ordre de la mempool et du Dark Pool
-fn sync_blocks_with_pools(chain: &mut Blockchain, blocks: &[Block], mempool: &Arc<Mutex<Vec<Transaction>>>, dex_pool: &SharedPool) -> bool {
-    // Avant la synchro : nos blocs déjà identiques (connus) et ceux qui vont être remplacés (orphelins)
-    let incoming: std::collections::HashSet<String> = blocks.iter().map(|b| b.header.hash.clone()).collect();
-    let mut known = std::collections::HashSet::new();
-    let mut orphans = Vec::new();
-    if let Some(first) = blocks.first() {
-        for i in first.header.index..=chain.current_height {
-            if let Some(b) = chain.get_block_by_height(i) {
-                if incoming.contains(&b.header.hash) { known.insert(b.header.hash.clone()); } else { orphans.push(b); }
+// 3c-4c : corps d'une branche plus lourde, téléchargés auprès d'UN pair
+struct BodySync {
+    plan: BranchPlan,
+    next: usize,    // index dans plan.path du prochain corps attendu
+    switched: bool, // bascule faite : la suite s'applique bloc par bloc
+}
+
+// 3c-4c : issue d'un lot de corps
+enum BodiesOutcome {
+    More(String),    // lot suivant à demander après ce hash
+    Done,            // tête de la branche atteinte
+    Lied(String),    // un corps ne correspond pas à son en-tête vérifié : le pair ment
+    Abandon(String), // bloc refusé par le consensus, ou notre chaîne a bougé : on arrête, sans bannir
+}
+
+// 3c-4c : applique un lot de corps (verrou de la chaîne tenu). Jusqu'au point de bascule : contrôlés puis rangés sur disque ;
+// au point de bascule : bascule atomique ; ensuite : validation stricte bloc par bloc. Puis mempool et DEX remis en ordre.
+fn apply_bodies(chain: &mut Blockchain, bs: &mut BodySync, blocks: Vec<Block>, mempool: &Arc<Mutex<Vec<Transaction>>>, dex_pool: &SharedPool) -> BodiesOutcome {
+    if blocks.is_empty() { chain.clear_branch_bodies(); return BodiesOutcome::Abandon("le pair n'a plus la branche".into()); }
+    let tip = bs.plan.ancestor + bs.plan.path.len() as u64;
+    let (mut applied, mut orphans, mut orphan_micro, mut stop) = (Vec::new(), Vec::new(), Vec::new(), None);
+    for b in blocks {
+        let Some(expected) = bs.plan.path.get(bs.next) else { break }; // au-delà de la tête annoncée : ignoré
+        if &b.header.hash != expected { stop = Some(BodiesOutcome::Lied("bloc hors de la branche annoncée".into())); break; }
+        let parent = if bs.next == 0 { chain.hash_at(bs.plan.ancestor) } else { Some(bs.plan.path[bs.next - 1].clone()) };
+        let Some(parent) = parent else { stop = Some(BodiesOutcome::Abandon("ancêtre hors de notre chaîne".into())); break };
+        if let Err(e) = chain.check_body(&b, &parent) { stop = Some(BodiesOutcome::Lied(e)); break; }
+        let h = b.header.index;
+        if !bs.switched {
+            if let Err(e) = chain.stash_body(&b) { stop = Some(BodiesOutcome::Abandon(e)); break; }
+            bs.next += 1;
+            if h == bs.plan.switch {
+                match chain.switch_to_branch(&bs.plan) {
+                    Ok((o, mo)) => {
+                        bs.switched = true;
+                        orphans = o;
+                        orphan_micro = mo; // 3c-4d-2 : microblocs de l'ancienne branche
+                        applied.extend(((bs.plan.ancestor + 1)..=h).filter_map(|x| chain.get_block_by_height(x)));
+                    }
+                    Err(e) => { stop = Some(BodiesOutcome::Abandon(e)); break; }
+                }
             }
+        } else {
+            if let Err(e) = chain.validate_and_add_external_block(b.clone(), tip) { stop = Some(BodiesOutcome::Abandon(e)); break; }
+            bs.next += 1;
+            applied.push(b);
         }
     }
+    if !bs.switched && stop.is_some() { chain.clear_branch_bodies(); }
 
-    if !chain.resolve_partial_fork(blocks.to_vec()) { return false; }
-
-    {
+    // Mempool : les TX des blocs remplacés y reviennent si elles sont encore valides ; DEX : seuls les blocs neufs
+    if !applied.is_empty() || !orphans.is_empty() {
         let mut mp = mempool.lock().unwrap();
-        // 1. Les TX des blocs orphelins retournent en mempool (si toujours valides sur la nouvelle chaîne)
         let mut reinjected = 0;
-        for b in &orphans {
-            for t in &b.transactions {
-                if check_tx_admission(chain, &mp, t).is_ok() { mp.push(t.clone()); reinjected += 1; }
-            }
+        for t in orphans.iter().flat_map(|b| b.transactions.iter()).chain(orphan_micro.iter().flat_map(|m| m.transactions.iter())) {
+            if check_tx_admission(chain, &mp, t).is_ok() { mp.push(t.clone()); reinjected += 1; }
         }
         if reinjected > 0 { println!("♻️ [FORK] {} transaction(s) des blocs orphelins remises en mempool.", reinjected); }
-        // 2. Purge générale
         purge_mempool(chain, &mut mp);
+        drop(mp);
+        let mut dp = dex_pool.lock().unwrap();
+        for b in &applied { apply_block_to_dex(&mut dp, b); }
     }
 
-    // 3. DEX : uniquement les blocs réellement nouveaux (pas de double déduction)
-    let mut dp = dex_pool.lock().unwrap();
-    for b in blocks.iter().filter(|b| !known.contains(&b.header.hash)) {
-        apply_block_to_dex(&mut dp, b);
+    match stop {
+        Some(s) => s,
+        None if bs.next >= bs.plan.path.len() => BodiesOutcome::Done,
+        None => BodiesOutcome::More(bs.plan.path[bs.next - 1].clone()),
     }
-    true
+}
+
+// 3c-4c : relaie un bloc à tous nos pairs, sauf `except`
+fn relay_block(active_peers: &ActivePeers, except: &str, block: &Block, my_port: &str) {
+    let env = P2PMessage::NewBlock { block: block.clone(), sender_port: my_port.to_string() };
+    if let Ok(payload) = bincode::serialize(&env) {
+        let mut framed = (payload.len() as u32).to_be_bytes().to_vec();
+        framed.extend_from_slice(&payload);
+        let ap = active_peers.lock().unwrap().clone();
+        for (peer_id, sender) in ap.iter() {
+            if peer_id != except { let _ = sender.try_send(framed.clone()); }
+        }
+    }
+}
+
+// 3c-4b-3b : dernier index L2 de notre base (0 : aucun microbloc)
+fn last_l2_index(chain: &Blockchain) -> u64 {
+    chain.db.open_tree("l2_blocks").ok()
+        .and_then(|t| t.iter().rev().next())
+        .and_then(|r| r.ok())
+        .and_then(|(_, v)| bincode::deserialize::<crate::block::MicroBlock>(&v).ok())
+        .map_or(0, |mb| mb.micro_index)
 }
 
 // Lecture avec préfixe de taille (TCP Framing)
@@ -298,8 +383,8 @@ async fn read_p2p_message<R: AsyncReadExt + std::marker::Unpin>(reader: &mut R, 
     if reader.read_exact(&mut len_buf).await.is_err() { return None; }
     let length = u32::from_be_bytes(len_buf) as usize;
     
-    // 2. Limite stricte à 33 Mo (32 Mo de bloc + 1 Mo de marge Bincode) = 34_603_008 octets
-    const MAX_MESSAGE_SIZE: usize = 34_603_008; 
+    // 2. Limite stricte à 65 Mo (32 Mo de bloc L1 + 32 Mo de données L2 + 1 Mo de marge Bincode) = 68_157_440 octets
+    const MAX_MESSAGE_SIZE: usize = 68_157_440;
     
     if length > MAX_MESSAGE_SIZE {
         println!("🚨 [SÉCURITÉ] Flux TCP ignoré : Message binaire trop volumineux ({} octets).", length);
@@ -401,6 +486,11 @@ pub fn start_peer_connection(
             sender_port: my_port.clone() 
         }).await;
 
+        // 3c-4b-3b : branche d'en-têtes en cours de téléchargement auprès de CE pair (une seule à la fois)
+        let mut header_sync: Option<HeaderSync> = None;
+        // 3c-4c : corps de la branche plus lourde en cours de téléchargement auprès de CE pair
+        let mut body_sync: Option<BodySync> = None;
+
         // La boucle d'écoute existante...
         // On lit directement sur read_half
         while let Some(message) = read_p2p_message(&mut read_half, &peer_ip).await {
@@ -416,45 +506,20 @@ pub fn start_peer_connection(
                         }
                     } 
 
-                    let (is_behind, i_am_ahead, my_height, genesis_valid, my_l2_index, locator_hashes) = {
+                    let (is_behind, i_am_ahead, my_height, genesis_valid, locators) = {
                         let chain = blockchain.lock().unwrap(); 
                         let my_h = chain.current_height + 1;
                         let genesis_ok = genesis_hash == chain.get_block_by_height(0).unwrap().header.hash;
-                        
-                        // 1. Récupérer notre index L2 actuel
-                        let mut l2_idx = 0;
-                        if let Ok(l2_tree) = chain.db.open_tree("l2_blocks") {
-                            if let Some(Ok((_, value))) = l2_tree.iter().rev().next() {
-                                if let Ok(last_mb) = bincode::deserialize::<crate::block::MicroBlock>(&value) {
-                                    l2_idx = last_mb.micro_index;
-                                }
-                            }
-                        }
-
-                        // 2. Générer les locators L1
-                        let mut locators = Vec::new();
-                        let len = my_h as usize;
-                        if len > 0 {
-                            locators.push(chain.get_block_by_height((len - 1) as u64).unwrap().header.hash.clone());
-                            if len > 1 { locators.push(chain.get_block_by_height((len - 2) as u64).unwrap().header.hash.clone()); }
-                            let mut idx = len.saturating_sub(2).saturating_sub(5);
-                            while idx > 0 && locators.len() < 10 {
-                                locators.push(chain.get_block_by_height(idx as u64).unwrap().header.hash.clone());
-                                idx = idx.saturating_sub(5);
-                            }
-                            if locators.last() != Some(&chain.get_block_by_height(0).unwrap().header.hash) {
-                                locators.push(chain.get_block_by_height(0).unwrap().header.hash.clone()); 
-                            }
-                        }
-                        
-                        (current_height > my_h, my_h > current_height, my_h, genesis_ok, l2_idx, locators)
+                        // 3c-4b-3b : localisateurs lus dans l'index (une seule définition)
+                        (current_height > my_h, my_h > current_height, my_h, genesis_ok, chain.locators())
                     }; 
 
                     if !genesis_valid { break; }
 
-                    // On demande une synchro si le L1 est en retard, OU si le L1 est à la même hauteur (pour vérifier le L2)
+                    // 3c-4b-3b : en retard OU même hauteur → les EN-TÊTES d'abord (aucun corps de bloc avant leur vérification).
+                    // Lot vide (même chaîne) : la suite demande le L2 puis la mempool.
                     if is_behind || current_height == my_height {
-                        send_message_to_channel(&tx, P2PMessage::SyncRequest { locator_hashes, last_l2_index: my_l2_index, sender_port: my_port.clone() }).await;
+                        send_message_to_channel(&tx, P2PMessage::GetHeaders { locators }).await;
                     } else if i_am_ahead {
                         send_message_to_channel(&tx, P2PMessage::Handshake { genesis_hash, current_height: my_height, sender_port: my_port.clone() }).await;
                     } else {
@@ -463,219 +528,223 @@ pub fn start_peer_connection(
 					}
                 },
 
-                P2PMessage::SyncRequest { locator_hashes, last_l2_index, sender_port: _ } => {
-                    let data_to_send = {
+                // 3c-4b-3b : répondeur. Nos en-têtes après le premier localisateur connu, lus dans l'index (aucun corps relu)
+                P2PMessage::GetHeaders { locators } => {
+                    let headers = blockchain.lock().unwrap().headers_after(&locators, MAX_HEADERS_PER_MSG);
+                    send_message_to_channel(&tx, P2PMessage::Headers { headers }).await;
+                },
+
+                // 3c-4c : répondeur. Nos blocs après `from` (chaîne active), lot borné en octets, lu hors de la boucle réseau
+                P2PMessage::GetBlocks { from } => {
+                    let bc = Arc::clone(&blockchain);
+                    let blocks = tokio::task::spawn_blocking(move || {
+                        let chain = bc.lock().unwrap();
+                        let blocks = chain.blocks_after(&from, MAX_BLOCKS_BATCH_BYTES);
+                        blocks
+                    }).await.unwrap_or_default();
+                    send_message_to_channel(&tx, P2PMessage::Blocks { blocks }).await;
+                },
+
+                // 3c-4c : un lot de corps de la branche en cours (non demandé : ignoré)
+                P2PMessage::Blocks { blocks } => {
+                    let Some(mut bs) = body_sync.take() else { continue; };
+                    if let Some(last) = blocks.last() { println!("📥 [SYNC] Bloc téléchargé ! (Index {})", last.header.index); }
+                    let (bc, mp, dp) = (Arc::clone(&blockchain), Arc::clone(&mempool), Arc::clone(&dex_pool));
+                    let (bs, outcome) = tokio::task::spawn_blocking(move || {
+                        let mut chain = bc.lock().unwrap();
+                        let o = apply_bodies(&mut chain, &mut bs, blocks, &mp, &dp);
+                        (bs, o)
+                    }).await.unwrap();
+                    match outcome {
+                        BodiesOutcome::More(from) => {
+                            body_sync = Some(bs);
+                            send_message_to_channel(&tx, P2PMessage::GetBlocks { from }).await;
+                        }
+                        BodiesOutcome::Lied(e) => {
+                            println!("❌ [SÉCURITÉ] Corps de bloc falsifié : {}", e);
+                            ban_peer(&peer_ip, "Corps de blocs falsifiés");
+                            break;
+                        }
+                        BodiesOutcome::Abandon(e) => println!("❌ [SYNC] Échec de la fusion ! ({})", e),
+                        BodiesOutcome::Done => {
+                            let (tip, size, l2) = { let chain = blockchain.lock().unwrap(); (chain.get_last_block(), chain.current_height + 1, last_l2_index(&chain)) };
+                            println!("✅ [SYNC] Rattrapage réussi ! La blockchain locale est à jour (Taille: {}).", size);
+
+                            let now = chrono::Local::now().format("%d-%m-%Y %H:%M:%S");
+                            let tx_count = tip.transactions.len();
+                            let tx_detail = if tx_count == 1 {
+                                "1 Coinbase".to_string()
+                            } else {
+                                format!("1 Coinbase + {} Publique/Swap/Loto", tx_count - 1)
+                            };
+                            println!("\n====================================================================");
+                            println!("🔄 [SYNC] BLOC {} RATTRAPÉ ET REDIFFUSÉ !", tip.header.index);
+                            println!("🕒 Synchronisé le : {}", now);
+                            println!("🔗 Hash           : {}", tip.header.hash);
+                            println!("📝 Contenu        : {} transactions incluses ({})", tx_count, tx_detail);
+                            println!("====================================================================");
+
+                            // On relaie la bonne nouvelle au reste du réseau !
+                            relay_block(&active_peers, &actual_peer_id, &tip, &my_port);
+                            // Puis le L2 (microblocs) et la mempool, par l'ancienne voie jusqu'au 3c-4d
+                            send_message_to_channel(&tx, P2PMessage::SyncRequest { locator_hashes: vec![tip.header.hash.clone()], last_l2_index: l2, sender_port: my_port.clone() }).await;
+                        }
+                    }
+                },
+
+                // 3c-4b-3b : un lot d'en-têtes, vérifié en entier AVANT tout corps de bloc. Un seul en-tête faux = bannissement.
+                P2PMessage::Headers { headers } => {
+                    if headers.len() > MAX_HEADERS_PER_MSG {
+                        ban_peer(&peer_ip, "Lot d'en-têtes géant");
+                        break;
+                    }
+                    let full = headers.len() == MAX_HEADERS_PER_MSG;
+
+                    // 1. Ouverture ou suite de la branche (lectures seules sous le verrou)
+                    let (sync, fresh, genesis_hash) = {
                         let chain = blockchain.lock().unwrap();
-                        let mut found_idx = 0; 
-                        
-                        // RECHERCHE DYNAMIQUE DE L'ANCÊTRE
-                        for locator in locator_hashes {
-                            let mut found = false;
-                            for i in (0..=chain.current_height).rev() {
-                                if chain.get_block_by_height(i).unwrap().header.hash == locator {
-                                    found_idx = i as usize;
-                                    found = true; break;
-                                }
-                            }
-                            if found { break; }
-                        }
-                        
-                        let mut blocks = Vec::new();
-                        if (found_idx as u64) < chain.current_height {
-                            for i in (found_idx as u64 + 1)..=chain.current_height {
-                                if let Some(b) = chain.get_block_by_height(i) {
-                                    blocks.push(b);
-                                }
-                            }
-                        }
+                        // Préfixe déjà sur NOTRE chaîne active : rien à vérifier (localisateurs espacés, ou rejeu)
+                        let known = headers.iter().take_while(|h| chain.hash_at(h.index).as_deref() == Some(h.hash.as_str())).count();
+                        let fresh = headers[known..].to_vec();
+                        let sync = match (header_sync.take(), fresh.first()) {
+                            (_, None) => None,
+                            (Some(s), Some(f)) if s.tip.header.hash == f.previous_hash => Some(s),
+                            (_, Some(f)) => chain.start_header_sync(&f.previous_hash),
+                        };
+                        (sync, fresh, chain.hash_at(0).unwrap_or_default())
+                    };
 
-                        // RECHERCHE DES MICROBLOCS L2 MANQUANTS
-                        let mut m_blocks = Vec::new();
-                        if let Ok(l2_tree) = chain.db.open_tree("l2_blocks") {
-                            for item in l2_tree.iter() {
-                                if let Ok((_, value)) = item {
-                                    if let Ok(mb) = bincode::deserialize::<crate::block::MicroBlock>(&value) {
-                                        if mb.micro_index > last_l2_index {
-                                            m_blocks.push(mb);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if !blocks.is_empty() || !m_blocks.is_empty() {
-                            Some((blocks, m_blocks))
+                    // 2. Rien de neuf : lot plein → on continue après lui ; sinon même chaîne → L2 puis mempool
+                    if fresh.is_empty() {
+                        if let (true, Some(last)) = (full, headers.last()) {
+                            send_message_to_channel(&tx, P2PMessage::GetHeaders { locators: vec![last.hash.clone()] }).await;
                         } else {
-                            None
+                            let (locator_hashes, l2) = { let chain = blockchain.lock().unwrap(); (chain.locators(), last_l2_index(&chain)) };
+                            send_message_to_channel(&tx, P2PMessage::SyncRequest { locator_hashes, last_l2_index: l2, sender_port: my_port.clone() }).await;
                         }
-                    }; 
+                        continue;
+                    }
+                    // Parent hors de notre chaîne active : on ignore, sans bannir (notre chaîne a pu bouger entre-temps)
+                    let Some(mut sync) = sync else { continue; };
 
-					// Extrait les vecteurs, ou crée des vecteurs vides si data_to_send est None
-					let (blocks_to_send, micro_blocks_to_send) = data_to_send.unwrap_or_default();
+                    // 3. Vérification hors verrou : une VM RandomX (mode light) pour la seule graine courante
+                    let (sync_back, result, local_failure) = tokio::task::spawn_blocking(move || {
+                        let vm: std::cell::RefCell<Option<(String, randomx_rs::RandomXVM)>> = std::cell::RefCell::new(None);
+                        let failed = std::cell::Cell::new(false);
+                        let pow = |seed: &str, h: &BlockHeader| -> Vec<u8> {
+                            let mut slot = vm.borrow_mut();
+                            if slot.as_ref().map(|(s, _)| s.as_str()) != Some(seed) {
+                                let flags = randomx_rs::RandomXFlag::get_recommended_flags();
+                                *slot = randomx_rs::RandomXCache::new(flags, seed.as_bytes()).ok()
+                                    .and_then(|c| randomx_rs::RandomXVM::new(flags, Some(c), None).ok())
+                                    .map(|v| (seed.to_string(), v));
+                            }
+                            match slot.as_ref().map(|(_, v)| v.calculate_hash(h.pow_data().as_bytes())) {
+                                Some(Ok(hash)) => hash,
+                                _ => { failed.set(true); Vec::new() }
+                            }
+                        };
+                        let r = sync.extend(&fresh, &genesis_hash, chrono::Utc::now().timestamp(), &pow);
+                        (sync, r, failed.get())
+                    }).await.unwrap();
+                    sync = sync_back;
 
+                    if let Err(e) = result {
+                        // Panne RandomX locale : le pair n'y est pour rien
+                        if local_failure {
+                            println!("⚠️ [SYNC] RandomX indisponible : synchro des en-têtes interrompue.");
+                            break;
+                        }
+                        println!("❌ [SÉCURITÉ] En-tête invalide : {}", e);
+                        ban_peer(&peer_ip, "En-têtes invalides");
+                        break;
+                    }
+
+                    // 4. Plus lourde que notre chaîne : les en-têtes passent dans l'index. Sinon ils restent en mémoire.
+                    let heavier = {
+                        let chain = blockchain.lock().unwrap();
+                        let heavier = chain.branch_is_heavier(&sync);
+                        if heavier { chain.store_branch(&mut sync); }
+                        heavier
+                    };
+                    if !heavier && sync.pending.len() > MAX_PENDING_HEADERS {
+                        println!("⚠️ [SYNC] Branche d'en-têtes trop longue sans dépasser notre travail : abandonnée.");
+                        break;
+                    }
+
+                    // 5. Lot plein : la suite. Branche complète et plus lourde : ses CORPS, par lots, depuis l'ancêtre (3c-4c).
+                    //    Pas plus lourde : depuis la tête du pair (seuls les microblocs reviennent).
+                    if full {
+                        let tip_hash = sync.tip.header.hash.clone();
+                        header_sync = Some(sync);
+                        send_message_to_channel(&tx, P2PMessage::GetHeaders { locators: vec![tip_hash] }).await;
+                    } else if heavier {
+                        let start = {
+                            let chain = blockchain.lock().unwrap();
+                            let start = chain.branch_plan(&sync.tip.header.hash).and_then(|p| chain.hash_at(p.ancestor).map(|from| (p, from)));
+                            start
+                        };
+                        // None : notre chaîne a bougé entre-temps, plus rien à télécharger
+                        if let Some((plan, from)) = start {
+                            body_sync = Some(BodySync { plan, next: 0, switched: false });
+                            send_message_to_channel(&tx, P2PMessage::GetBlocks { from }).await;
+                        }
+                    } else {
+                        let l2 = last_l2_index(&blockchain.lock().unwrap());
+                        send_message_to_channel(&tx, P2PMessage::SyncRequest { locator_hashes: vec![sync.tip.header.hash.clone()], last_l2_index: l2, sender_port: my_port.clone() }).await;
+                    }
+                },
+
+                // 3c-4c : le L1 passe par GetHeaders/GetBlocks. Ici, seuls les microblocs L2 : localisateurs ignorés
+                // 3c-4d-3 : lus à partir de last_l2_index seulement, par lots bornés en octets (le demandeur redemande la suite)
+                P2PMessage::SyncRequest { locator_hashes: _, last_l2_index, sender_port: _ } => {
+                    let micro_blocks = blockchain.lock().unwrap().micro_blocks_after(last_l2_index, MAX_BLOCKS_BATCH_BYTES);
 					// On répond TOUJOURS pour ne pas bloquer la machine à états de l'autre nœud
-					send_message_to_channel(&tx, P2PMessage::SyncResponse { 
-						blocks: blocks_to_send, 
-						micro_blocks: micro_blocks_to_send 
-					}).await;
+					send_message_to_channel(&tx, P2PMessage::SyncResponse { blocks: Vec::new(), micro_blocks }).await;
                 },
                 
-                P2PMessage::SyncResponse { blocks, micro_blocks } => {
-                    if blocks.is_empty() && micro_blocks.is_empty() {
+                // 3c-4c : le L1 arrive par GetHeaders/GetBlocks (rattrapage affiché à la fin des corps). Ici : le L2.
+                P2PMessage::SyncResponse { blocks: _, micro_blocks } => {
+                    if micro_blocks.is_empty() {
                         println!("✅ [SYNC] Nœud parfaitement à jour (L1 et L2). Récupération de la Mempool...");
                         send_message_to_channel(&tx, P2PMessage::GetMempool).await;
                         continue;
                     }
                     
-                    let mut needs_sync_request = false;
-                    let mut locators = Vec::new();
-
-                    // ===================================
-                    // 1. SYNCHRONISATION DU L1
-                    // ===================================
-                    if !blocks.is_empty() {
-                        let incoming_last = blocks.last().unwrap();
-                        
-                        let mut chain = blockchain.lock().unwrap(); 
-                        let current_height = chain.current_height + 1;
-
-                        if incoming_last.header.index < current_height {
-                            let our_hash = &chain.get_block_by_height(incoming_last.header.index).unwrap().header.hash;
-                            if our_hash == &incoming_last.header.hash {
-                                // On est déjà à jour sur ce bloc L1
-                            } else {
-                                // Cas de fork
-                                println!("📥 [SYNC] Bloc téléchargé ! (Index {})", incoming_last.header.index);
-                                if sync_blocks_with_pools(&mut chain, &blocks, &mempool, &dex_pool) {
-                                    println!("✅ [SYNC] Rattrapage réussi ! La blockchain locale est à jour (Taille: {}).", chain.current_height + 1);
-                                    
-                                    let now = chrono::Local::now().format("%d-%m-%Y %H:%M:%S");
-                                    let tx_count = incoming_last.transactions.len();
-                                    let tx_detail = if tx_count == 1 { 
-                                        "1 Coinbase".to_string() 
-                                    } else { 
-                                        format!("1 Coinbase + {} Publique/Swap/Loto", tx_count - 1) 
-                                    };
-                                    println!("\n====================================================================");
-                                    println!("🔄 [SYNC] BLOC {} RATTRAPÉ ET REDIFFUSÉ !", incoming_last.header.index);
-                                    println!("🕒 Synchronisé le : {}", now);
-                                    println!("🔗 Hash           : {}", incoming_last.header.hash);
-                                    println!("📝 Contenu        : {} transactions incluses ({})", tx_count, tx_detail);
-                                    println!("====================================================================");
-                                    
-                                    let env = P2PMessage::NewBlock { 
-                                        block: incoming_last.clone(), 
-                                        sender_port: my_port.clone() 
-                                    };
-                                    if let Ok(payload) = bincode::serialize(&env) {
-                                        let length = (payload.len() as u32).to_be_bytes();
-                                        let mut framed = Vec::with_capacity(4 + payload.len());
-                                        framed.extend_from_slice(&length);
-                                        framed.extend_from_slice(&payload);
-                                        let ap = active_peers.lock().unwrap().clone();
-                                        for (peer_id, sender) in ap.iter() {
-                                            if peer_id != &actual_peer_id {
-                                                let _ = sender.try_send(framed.clone()); 
-                                            }
-                                        }
-                                    }
-                                    needs_sync_request = true;
-                                    locators = vec![incoming_last.header.hash.clone()];
-                                } else {
-                                    println!("❌ [SYNC] Échec de la fusion !");
-                                }
-                            }
-                        } else {
-                            println!("📥 [SYNC] Bloc téléchargé ! (Index {})", incoming_last.header.index);
-                            
-                            if sync_blocks_with_pools(&mut chain, &blocks, &mempool, &dex_pool) { 
-                                println!("✅ [SYNC] Rattrapage réussi ! La blockchain locale est à jour (Taille: {}).", chain.current_height + 1);
-
-                                // On relaie la bonne nouvelle au reste du réseau !
-                                if let Some(last_block) = blocks.last() {
-                                    
-                                    let now = chrono::Local::now().format("%d-%m-%Y %H:%M:%S");
-                                    let tx_count = last_block.transactions.len();
-                                    let tx_detail = if tx_count == 1 { 
-                                        "1 Coinbase".to_string() 
-                                    } else { 
-                                        format!("1 Coinbase + {} Publique/Swap/Loto", tx_count - 1) 
-                                    };
-
-                                    println!("\n====================================================================");
-                                    println!("🔄 [SYNC] BLOC {} RATTRAPÉ ET REDIFFUSÉ !", last_block.header.index);
-                                    println!("🕒 Synchronisé le : {}", now);
-                                    println!("🔗 Hash           : {}", last_block.header.hash);
-                                    println!("📝 Contenu        : {} transactions incluses ({})", tx_count, tx_detail);
-                                    println!("====================================================================");
-
-                                    let env = P2PMessage::NewBlock { 
-                                        block: last_block.clone(), 
-                                        sender_port: my_port.clone() 
-                                    };
-                                    if let Ok(payload) = bincode::serialize(&env) {
-                                        let length = (payload.len() as u32).to_be_bytes();
-                                        let mut framed = Vec::with_capacity(4 + payload.len());
-                                        framed.extend_from_slice(&length);
-                                        framed.extend_from_slice(&payload);
-
-                                        let ap = active_peers.lock().unwrap().clone();
-                                        for (peer_id, sender) in ap.iter() {
-                                            if peer_id != &actual_peer_id {
-                                                let _ = sender.try_send(framed.clone()); 
-                                            }
-                                        }
-                                    }
-                                }
-
-                                needs_sync_request = true;
-                                locators = vec![incoming_last.header.hash.clone()];
-
-                            } else {
-                                println!("❌ [SYNC] Échec de la fusion !");
-                            }
-                        }
-                    }
-
                     // ===================================
                     // 2. SYNCHRONISATION DU L2
                     // ===================================
-                    if !micro_blocks.is_empty() {
+                    // 3c-4d-3 : la séquence est stricte : au premier refus, les suivants échoueraient aussi (on s'arrête, sans bannir)
+                    let (before_l2, after_l2) = {
                         let mut chain = blockchain.lock().unwrap();
+                        let before_l2 = last_l2_index(&chain);
                         let mut added_l2 = 0;
                         
                         for mb in micro_blocks {
+                            let idx = mb.micro_index;
                             // Le tribunal L2 s'occupe de valider l'ancre parent L1 et la signature
-                            if let Ok(_) = chain.validate_and_add_microblock(mb) {
-                                added_l2 += 1;
+                            match chain.validate_and_add_microblock(mb) {
+                                Ok(_) => added_l2 += 1,
+                                Err(e) => { println!("❌ [SYNC] MicroBloc L2 #{} refusé, arrêt du lot : {}", idx, e); break; }
                             }
                         }
                         if added_l2 > 0 {
                             println!("✅ [SYNC] {} MicroBlocs L2 synchronisés avec succès via P2P !", added_l2);
                         }
+                        (before_l2, last_l2_index(&chain))
+                    };
+
+                    // 3c-4d-3 : on a avancé → on redemande la suite (lots bornés) ; sinon on passe à la mempool
+                    if after_l2 > before_l2 {
+                        send_message_to_channel(&tx, P2PMessage::SyncRequest { locator_hashes: Vec::new(), last_l2_index: after_l2, sender_port: my_port.clone() }).await;
+                        continue;
                     }
 
                     // ===================================
                     // 3. CONTINUITÉ
                     // ===================================
-                    if needs_sync_request {
-                        let my_l2_index = {
-                            let chain = blockchain.lock().unwrap();
-                            let mut idx = 0;
-                            if let Ok(l2_tree) = chain.db.open_tree("l2_blocks") {
-                                if let Some(Ok((_, value))) = l2_tree.iter().rev().next() {
-                                    if let Ok(last_mb) = bincode::deserialize::<crate::block::MicroBlock>(&value) {
-                                        idx = last_mb.micro_index;
-                                    }
-                                }
-                            }
-                            idx
-                        };
-                        send_message_to_channel(&tx, P2PMessage::SyncRequest { locator_hashes: locators, last_l2_index: my_l2_index, sender_port: my_port.clone() }).await;
-                    } else {
-                        // La blockchain est totalement synchronisée (L1 et L2 à jour), on aspire la mempool !
-                        send_message_to_channel(&tx, P2PMessage::GetMempool).await;
-                    }
+                    // La blockchain est totalement synchronisée (L1 et L2 à jour), on aspire la mempool !
+                    send_message_to_channel(&tx, P2PMessage::GetMempool).await;
                 },
 
                 P2PMessage::NewBlock { block, sender_port } => {
@@ -708,16 +777,8 @@ pub fn start_peer_connection(
                                 let flags = randomx_rs::RandomXFlag::get_recommended_flags();
                                 if let Ok(cache) = randomx_rs::RandomXCache::new(flags, s.as_bytes()) {
                                     if let Ok(vm) = randomx_rs::RandomXVM::new(flags, Some(cache), None) {
-                                        let miner_address = b_clone.transactions.get(0)
-                                            .and_then(|tx| tx.outputs.get(0))
-                                            .map(|out| out.stealth_address.replace("COINBASE_", ""))
-                                            .unwrap_or_default();
-
-                                        let header_data = format!("{}{}{}{}{}{}{}", 
-                                            miner_address, b_clone.header.index, b_clone.header.timestamp, 
-                                            b_clone.header.previous_hash, b_clone.header.nonce,
-                                            b_clone.header.l2_root, b_clone.header.tx_root 
-                                        );
+                                        // 3c-4a : la PoW se vérifie sur l'en-tête SEUL
+                                        let header_data = b_clone.header.pow_data();
 
                                         if let Ok(hash_bytes) = vm.calculate_hash(header_data.as_bytes()) {
                                             let hash_ok = hex::encode(&hash_bytes) == b_clone.header.hash;
@@ -774,23 +835,10 @@ pub fn start_peer_connection(
 								}
 							}
 
-							if let Err(_) = chain.validate_and_add_external_block(block_clone) {
-                                // Préparation des locators pour la synchro en cas de rejet
-                                let mut locators = Vec::new();
-                                let len = (chain.current_height + 1) as usize;
-                                if len > 0 {
-                                    locators.push(chain.get_block_by_height((len - 1) as u64).unwrap().header.hash.clone());
-                                    if len > 1 { locators.push(chain.get_block_by_height((len - 2) as u64).unwrap().header.hash.clone()); }
-                                    let mut idx = len.saturating_sub(2).saturating_sub(5);
-                                    while idx > 0 && locators.len() < 10 {
-                                        locators.push(chain.get_block_by_height(idx as u64).unwrap().header.hash.clone());
-                                        idx = idx.saturating_sub(5);
-                                    }
-                                    if locators.last() != Some(&chain.get_block_by_height(0).unwrap().header.hash) {
-                                        locators.push(chain.get_block_by_height(0).unwrap().header.hash.clone()); 
-                                    }
-                                }
-                                Err((chain.get_block_by_height(0).unwrap().header.hash.clone(), len as u64, locators))
+							let tip = block_clone.header.index; // bloc isolé : sa propre hauteur, ses étapes sont exigées
+							if let Err(_) = chain.validate_and_add_external_block(block_clone, tip) {
+                                // 3c-4b-3b : rejet → synchro des en-têtes, localisateurs lus dans l'index
+                                Err((chain.get_block_by_height(0).unwrap().header.hash.clone(), chain.current_height + 1, chain.locators()))
                             } else {
 								Ok(true) // VRAI : C'est un vrai nouveau bloc validé !
 							}
@@ -798,24 +846,12 @@ pub fn start_peer_connection(
 
                         // 4. Gestion du résultat réseau
                         match validation_result {
-                            Err((_, my_height, locator_hashes)) => {
+                            Err((_, my_height, locators)) => {
                                 // SI LE BLOC EST INVALIDE, ON RELÂCHE LE KILL SWITCH POUR LE MINEUR !
                                 crate::network::HIGHEST_KNOWN_BLOCK.store(my_height.saturating_sub(1), Ordering::Relaxed);
-                                
-                                let my_l2_index = {
-                                    let chain = bc_clone.lock().unwrap();
-                                    let mut idx = 0;
-                                    if let Ok(l2_tree) = chain.db.open_tree("l2_blocks") {
-                                        if let Some(Ok((_, value))) = l2_tree.iter().rev().next() {
-                                            if let Ok(last_mb) = bincode::deserialize::<crate::block::MicroBlock>(&value) {
-                                                idx = last_mb.micro_index;
-                                            }
-                                        }
-                                    }
-                                    idx
-                                };
 
-                                send_message_to_channel(&tx_clone, P2PMessage::SyncRequest { locator_hashes, last_l2_index: my_l2_index, sender_port: my_port_clone.clone() }).await;
+                                // 3c-4b-3b : les en-têtes d'abord (la réponse arrive dans la boucle de CETTE connexion)
+                                send_message_to_channel(&tx_clone, P2PMessage::GetHeaders { locators }).await;
                             },
                             Ok(is_new) => {
 								// BOUCLIER ANTI-TEMPÊTE
@@ -932,11 +968,9 @@ pub fn start_peer_connection(
 								return; // On avorte la tâche pour libérer le CPU
 							}
 
-							let parts: Vec<&str> = tx_clone.public_key.split('|').collect();
-							let l2_root = parts.get(0).cloned().unwrap_or("");
-							let tx_root = parts.get(1).cloned().unwrap_or("");
-							
-							let header_data = format!("{}{}{}{}{}{}{}", miner_address, current_height, timestamp, previous_hash, nonce, l2_root, tx_root);
+							// 3c-4b-0 : même définition que l'en-tête candidat (cible courante comprise)
+							let header_data = crate::block::BlockHeader::share_pow_data(&miner_address, current_height, timestamp, &previous_hash, nonce,
+								&crate::block::target_hex(&target), &tx_clone.public_key);
 							
 							let flags = randomx_rs::RandomXFlag::get_recommended_flags();
 							if let Ok(cache) = randomx_rs::RandomXCache::new(flags, seed.as_bytes()) {

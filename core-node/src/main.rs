@@ -669,16 +669,8 @@ async fn main() {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
 
-                    // Le PoW est désormais indissociable de l'adresse du mineur
-                    let header_data = format!("{}{}{}{}{}{}{}", 
-                        miner_address_clone,
-						candidate_block.header.index, 
-						candidate_block.header.timestamp, 
-						candidate_block.header.previous_hash, 
-						candidate_block.header.nonce,
-						candidate_block.header.l2_root,
-						candidate_block.header.tx_root // Verrouille l'intégrité des transactions !
-					);
+                    // Le PoW scelle l'en-tête, adresse du mineur comprise (3c-4a : une seule définition)
+                    let header_data = candidate_block.header.pow_data();
 
                     let hash_bytes = vm.calculate_hash(header_data.as_bytes()).unwrap();
                     candidate_block.header.hash = hex::encode(&hash_bytes);

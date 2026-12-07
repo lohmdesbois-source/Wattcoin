@@ -2,7 +2,6 @@ use crate::block::{Block, BlockHeader};
 use crate::transaction::{Transaction, TransactionType, TransactionOutput};
 use num_bigint::BigUint;
 use std::collections::HashSet;
-use randomx_rs::{RandomXFlag, RandomXCache, RandomXVM};
 use crate::WattError;
 use sha2::Digest;
 // SLED : Import de la base de données
@@ -11,9 +10,12 @@ use sled::Db;
 const FLAME: u64 = 1_000_000_000;
 const MAX_BLOCK_SIZE_BYTES: usize = 32 * 1024 * 1024; // 32 Mo maximum par bloc !
 const MAX_BLOCK_L2_SIZE_BYTES: usize = 2 * 1024 * 1024; // 2 Mo maximum par microbloc !
+pub const MAX_BLOCK_L2_DATA_BYTES: usize = 32 * 1024 * 1024; // 32 Mo de données L2 (étapes des ancrages) par bloc, EN PLUS des 32 Mo du L1
 const MATURITY_BLOCKS: u64 = 1; // 12 Prod
 pub const UNPEG_DELAY_BLOCKS: u64 = 10; // 720 Prod (1 jour) : fenêtre de contestation des retraits L2 → L1
 pub const MAX_TRACE_STEPS: u64 = 1 << 20; // étapes max dans un ancrage (borne la longueur des chemins de contestation)
+pub const L2_FREEZE_BLOCKS: u64 = 30; // 5 040 Prod (7 jours) : sans ancrage valide pendant ce délai, le L2 est gelé à jamais (> UNPEG_DELAY_BLOCKS)
+pub const L2_DATA_RETENTION_BLOCKS: u64 = 2 * UNPEG_DELAY_BLOCKS; // 1 440 en prod (2 jours) : au-delà, les étapes des ancrages sont élaguées
 const EXPECTED_BLOCK_TIME: u64 = 120;    // 2 mins (120 s)
 const INITIAL_REWARD: u64 = 15 * FLAME; // 15 Watts
 const TAIL_EMISSION: u64 = 600_000_000; // 0.6 Watts
@@ -23,6 +25,131 @@ pub const LOTTERY_TIME_BLOCK: u64 = 10; // 720 blocks pour un jour
 pub const EPOCH_BLOCKS: u64 = 255;  // toutes les 8H30 (8,5 Heures = 255 blocks)
 const MONTANT_STAKE: u64 = 100; // 10 000 Pour la prod (840 $)
 const FENETRE_DIFFICULTY: usize = 720; // 720 Pour la prod (un jour)
+
+/// 3c-4b-1 : RÉAJUSTEMENT DE LA DIFFICULTÉ, une seule définition (bloc suivant, redémarrage, travail d'une branche, synchro des en-têtes).
+/// Cible du bloc i (i ≥ 2) = f(cible du bloc i−1, horodatages des blocs max(0, i−FENETRE_DIFFICULTY)..=i−1).
+/// Chaque intervalle est borné à [1 s, 3 × EXPECTED_BLOCK_TIME], la moyenne est amortie (÷3), la cible ne dépasse jamais le maximum.
+pub fn next_target(prev_target: &BigUint, window: &[i64]) -> BigUint {
+    if window.len() < 2 { return prev_target.clone(); }
+    let max_time = (EXPECTED_BLOCK_TIME * 3) as i64;
+    let total_time: u64 = window.windows(2).map(|p| (p[1] - p[0]).clamp(1, max_time) as u64).sum();
+    let avg_time = total_time / (window.len() as u64 - 1);
+    let dampening = 3;
+    let damped_time = (avg_time + EXPECTED_BLOCK_TIME * (dampening - 1)) / dampening;
+    let max_target = BigUint::from_bytes_be(&[0xFF; 32]);
+    (prev_target * damped_time / EXPECTED_BLOCK_TIME).min(max_target)
+}
+
+/// Dérive d'horloge tolérée : un en-tête daté de plus de 2 h dans le futur est refusé
+pub const MAX_FUTURE_DRIFT: i64 = 7200;
+
+/// Cible du genesis et du bloc 1 (avant tout réajustement)
+pub fn initial_target() -> BigUint {
+    BigUint::from_bytes_be(&[0xFF; 32]) >> INITIAL_DIFFICULTY_SHIFT
+}
+
+/// Travail d'UN bloc miné sous cette cible (même mesure que calculate_total_work)
+pub fn block_work(target: &BigUint) -> BigUint {
+    BigUint::from_bytes_be(&[0xFF; 32]) / target
+}
+
+/// 3c-4b-2 : une entrée de l'index des en-têtes (arbre sled "headers", clé = hash) :
+/// un en-tête VÉRIFIÉ et le travail cumulé de SA branche depuis le genesis. Un fait immuable : une réorganisation n'efface rien.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HeaderEntry {
+    pub header: BlockHeader,
+    pub work: Vec<u8>, // travail cumulé (BigUint, big-endian)
+}
+
+impl HeaderEntry {
+    pub fn genesis(header: BlockHeader) -> Self {
+        HeaderEntry { header, work: block_work(&initial_target()).to_bytes_be() }
+    }
+    pub fn work(&self) -> BigUint { BigUint::from_bytes_be(&self.work) }
+    pub fn target(&self) -> Option<BigUint> { BigUint::parse_bytes(self.header.target_hex.as_bytes(), 16) }
+}
+
+/// 3c-4b-2 : VÉRIFICATION D'UN EN-TÊTE SEUL (sans son corps), contre son parent DÉJÀ vérifié.
+/// Pure : ni base, ni réseau, ni RandomX imposé (testable avec une preuve de travail jouet).
+///   `window` : horodatages des blocs max(0, i − FENETRE_DIFFICULTY)..=i − 1 de SA branche (le parent en dernier)
+///   `pow`    : RandomX(pow_data) avec la graine de SA branche
+/// Ok : l'entrée de l'index, travail cumulé compris. Err : en-tête invalide, le pair qui l'envoie ment.
+/// Ce qui exige le corps (tx_root, coinbase, transactions) est jugé à la réception du bloc.
+pub fn verify_header(h: &BlockHeader, parent: &HeaderEntry, window: &[i64], now: i64, pow: &dyn Fn(&BlockHeader) -> Vec<u8>) -> Result<HeaderEntry, String> {
+    if h.index != parent.header.index + 1 || h.previous_hash != parent.header.hash {
+        return Err("en-tête qui ne prolonge pas son parent".into());
+    }
+    if h.timestamp <= parent.header.timestamp { return Err("horodatage qui stagne ou recule".into()); }
+    if h.timestamp > now + MAX_FUTURE_DRIFT { return Err("en-tête venu du futur".into()); }
+    let parent_target = parent.target().ok_or("cible du parent illisible")?;
+    let target = if h.index >= 2 { next_target(&parent_target, window) } else { initial_target() };
+    if h.target_hex != crate::block::target_hex(&target) { return Err("target_hex ≠ cible du consensus".into()); }
+    let hash = pow(h);
+    if hex::encode(&hash) != h.hash { return Err("hash falsifié".into()); }
+    if BigUint::from_bytes_be(&hash) > target { return Err("preuve de travail sous la difficulté".into()); }
+    Ok(HeaderEntry { header: h.clone(), work: (parent.work() + block_work(&target)).to_bytes_be() })
+}
+
+/// 3c-4b-3a : en-têtes au plus par message Headers (≈ 2 000 × 2 Ko, loin des 65 Mo)
+pub const MAX_HEADERS_PER_MSG: usize = 2_000;
+/// En-têtes d'une branche gardés EN MÉMOIRE tant qu'elle n'est pas plus lourde que la nôtre (anti-spam : ≈ 14 jours de chaîne)
+pub const MAX_PENDING_HEADERS: usize = 10_000;
+/// 3c-4c : octets de blocs au plus par message Blocks (sous les 65 Mo d'un message ; un bloc seul, ≤ 64 Mo, passe toujours)
+pub const MAX_BLOCKS_BATCH_BYTES: usize = 60 * 1024 * 1024;
+
+/// 3c-4c : plan d'une bascule vers une branche dont les en-têtes sont DÉJÀ vérifiés (dans l'index)
+pub struct BranchPlan {
+    pub ancestor: u64,     // hauteur de l'ancêtre commun (sur NOTRE chaîne active)
+    pub path: Vec<String>, // hashes de la branche, de ancestor + 1 jusqu'à sa tête
+    pub switch: u64,       // première hauteur où la branche, pénalité comprise, pèse plus que notre chaîne
+}
+
+/// Hauteur du bloc dont le hash est la graine RandomX du bloc `height` (0 = le genesis). Une seule définition.
+pub fn seed_height(height: u64) -> u64 {
+    if height <= EPOCH_BLOCKS { return 0; }
+    let epoch = (height - 1) / EPOCH_BLOCKS;
+    (epoch * EPOCH_BLOCKS).saturating_sub(11)
+}
+
+/// Pénalité de réorganisation profonde : au-delà de 10 blocs remplacés, le travail de la branche est divisé par 2^(profondeur − 10).
+/// Une seule définition (synchro des en-têtes et bascule vers une branche).
+pub fn penalized_work(work: BigUint, reorg_depth: u64) -> BigUint {
+    if reorg_depth > 10 { work >> std::cmp::min(reorg_depth - 10, 256) as u32 } else { work }
+}
+
+/// 3c-4b-3a : une branche d'en-têtes téléchargée auprès d'UN pair, vérifiée lot par lot.
+/// Gardée en mémoire (`pending`) tant qu'elle n'est pas plus lourde que notre chaîne : jamais de disque pour une branche perdante.
+pub struct HeaderSync {
+    pub ancestor: u64,                              // hauteur de l'ancêtre commun (sur NOTRE chaîne active)
+    pub tip: HeaderEntry,                           // dernier en-tête vérifié (au départ : l'ancêtre)
+    context: std::collections::VecDeque<BlockHeader>, // ≤ FENETRE_DIFFICULTY derniers en-têtes de la branche, `tip` en dernier
+    pub pending: Vec<HeaderEntry>,                  // vérifiés au-dessus de l'ancêtre, pas encore sur le disque
+}
+
+impl HeaderSync {
+    /// Vérifie un lot qui prolonge la branche. Err : un en-tête invalide (le pair ment) ; rien du lot n'est gardé.
+    /// `pow(graine, en-tête)` : RandomX avec la graine donnée.
+    pub fn extend(&mut self, headers: &[BlockHeader], genesis_hash: &str, now: i64, pow: &dyn Fn(&str, &BlockHeader) -> Vec<u8>) -> Result<(), String> {
+        let (mut tip, mut ctx) = (self.tip.clone(), self.context.clone());
+        let mut verified = Vec::with_capacity(headers.len());
+        for h in headers {
+            let window: Vec<i64> = ctx.iter().map(|c| c.timestamp).collect();
+            let s = seed_height(h.index);
+            let seed = if s == 0 { genesis_hash.to_string() } else {
+                ctx.iter().find(|c| c.index == s).map(|c| c.hash.clone()).ok_or("graine de la branche introuvable")?
+            };
+            let e = verify_header(h, &tip, &window, now, &|x| pow(&seed, x))?;
+            ctx.push_back(h.clone());
+            if ctx.len() > FENETRE_DIFFICULTY { ctx.pop_front(); }
+            tip = e.clone();
+            verified.push(e);
+        }
+        self.tip = tip;
+        self.context = ctx;
+        self.pending.extend(verified);
+        Ok(())
+    }
+}
 
 pub struct Blockchain {
     pub db: Db,
@@ -62,6 +189,8 @@ impl Blockchain {
             println!("💾 HISTORIQUE CHARGÉ DEPUIS SLED : {} blocs retrouvés.", blockchain.current_height + 1);
             blockchain.rebuild_spent_cache();
             blockchain.recalculate_target_from_scratch();
+            blockchain.rebuild_header_index_if_missing(); // 3c-4b-2 : base d'avant l'index
+            blockchain.recover_interrupted_switch();      // 3c-4c : bascule coupée par un arrêt brutal ?
         }
 
         Ok(blockchain)
@@ -143,30 +272,77 @@ impl Blockchain {
 		Ok(())
 	}
 	
-	// Séquenceurs actifs d'un L2 : une caution (son UTXO L2_STAKE_) = une racine R.
-	// Un unstake ne retire QUE la caution qu'il dépense : les autres séquenceurs restent actifs.
-	pub fn active_sequencers(&self, l2_name: &str) -> Vec<String> {
-		let mut stakes: std::collections::HashMap<String, String> = std::collections::HashMap::new(); // UTXO de caution -> R
+	// Cautions actives d'un L2 : UTXO L2_STAKE_ → (racine R du séquenceur, montant).
+	// Une caution sort quand elle est dépensée : par SON unstake, ou saisie par une contestation prouvée.
+	pub fn active_stakes(&self, l2_name: &str) -> std::collections::HashMap<String, (String, u64)> {
+		let mut stakes = std::collections::HashMap::new();
 		for i in 0..=self.current_height {
 			let Some(b) = self.get_block_by_height(i) else { continue };
 			for past_tx in &b.transactions {
 				match &past_tx.tx_type {
 					TransactionType::L2Stake { l2_name: name, sequencer_pubkey } if name == l2_name => {
 						if let Some(o) = past_tx.outputs.iter().find(|o| o.stealth_address.starts_with("L2_STAKE_")) {
-							stakes.insert(o.kyber_capsule.clone(), sequencer_pubkey.clone());
+							stakes.insert(o.kyber_capsule.clone(), (sequencer_pubkey.clone(), o.amount));
 						}
 					}
-					TransactionType::L2Unstake { l2_name: name } if name == l2_name => {
+					TransactionType::L2Unstake { l2_name: name } | TransactionType::L2Challenge { l2_name: name, .. } if name == l2_name => {
 						for input in &past_tx.inputs { stakes.remove(&input.utxo_id); }
 					}
 					_ => {}
 				}
 			}
 		}
-		let mut roots: Vec<String> = stakes.into_values().collect();
+		stakes
+	}
+
+	// Séquenceurs actifs d'un L2 : une caution active = une racine R éligible.
+	pub fn active_sequencers(&self, l2_name: &str) -> Vec<String> {
+		let mut roots: Vec<String> = self.active_stakes(l2_name).into_values().map(|(r, _)| r).collect();
 		roots.sort();
 		roots.dedup();
 		roots
+	}
+
+	// Racine R du séquenceur qui a SIGNÉ l'ancrage #l2_height : sa signature est vérifiée contre chaque R
+	// ayant un jour cautionné ce L2 (déterministe, ne dépend pas du VRF du moment).
+	pub fn anchor_signer(&self, l2_name: &str, l2_height: u64) -> Option<String> {
+		let (mut roots, mut found) = (Vec::new(), None);
+		for i in 0..=self.current_height {
+			let Some(b) = self.get_block_by_height(i) else { continue };
+			for tx in &b.transactions {
+				match &tx.tx_type {
+					TransactionType::L2Stake { l2_name: n, sequencer_pubkey } if n == l2_name => roots.push(sequencer_pubkey.clone()),
+					TransactionType::L2Anchor { l2_name: n, l2_height: h, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, sequencer_signature, unpeg, .. }
+						if n == l2_name && *h == l2_height => {
+						let withdrawals = &tx.outputs[..(*unpeg as usize).min(tx.outputs.len())];
+						let msg = crate::transaction::anchor_message(n, *h, prev_root, state_root, *l1_height, *l2_total, utxo_root, trace_root, withdrawals);
+						found = Some((msg, sequencer_signature.clone()));
+					}
+					_ => {}
+				}
+			}
+		}
+		let (msg, sig) = found?;
+		let sig: wots::HyperSignature = serde_json::from_str(&sig).ok()?;
+		roots.into_iter().find(|r| crate::transaction::decode32(r).map_or(false, |root| sig.verify(&msg, &root)))
+	}
+
+	// Bloc du DERNIER ancrage de ce L2 signé par la racine R (None : R n'a jamais ancré ce L2)
+	pub fn last_anchor_block_by(&self, l2_name: &str, root: &[u8; 32]) -> Option<u64> {
+		let mut last = None;
+		for i in 0..=self.current_height {
+			let Some(b) = self.get_block_by_height(i) else { continue };
+			for tx in &b.transactions {
+				if let TransactionType::L2Anchor { l2_name: n, l2_height, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, sequencer_signature, unpeg, .. } = &tx.tx_type {
+					if n != l2_name { continue; }
+					let withdrawals = &tx.outputs[..(*unpeg as usize).min(tx.outputs.len())];
+					let msg = crate::transaction::anchor_message(n, *l2_height, prev_root, state_root, *l1_height, *l2_total, utxo_root, trace_root, withdrawals);
+					let signed = serde_json::from_str::<wots::HyperSignature>(sequencer_signature).map_or(false, |sig| sig.verify(&msg, root));
+					if signed { last = Some(i); }
+				}
+			}
+		}
+		last
 	}
 
 	// VRF : score imprévisible par séquenceur actif, le plus petit gagne (même règle pour le consensus et l'API)
@@ -182,36 +358,54 @@ impl Blockchain {
 		})
 	}
 
-	// Dernier ancrage gravé d'un L2 : (l2_height, state_root, l1_height, l2_total).
+	// Dernier ancrage VALIDE d'un L2 (les ancrages annulés n'ont jamais existé) : (l2_height, state_root, l1_height, l2_total).
 	// Aucun ancrage : (0, L2_GENESIS_ROOT, 0, 0)
 	pub fn last_anchor(&self, l2_name: &str) -> (u64, String, u64, u64) {
+		let voided = self.voided_anchors(l2_name);
 		for i in (0..=self.current_height).rev() {
 			let Some(b) = self.get_block_by_height(i) else { continue };
 			for tx in b.transactions.iter().rev() {
 				if let TransactionType::L2Anchor { l2_name: name, l2_height, state_root, l1_height, l2_total, .. } = &tx.tx_type {
-					if name == l2_name { return (*l2_height, state_root.clone(), *l1_height, *l2_total); }
+					if name == l2_name && !voided.contains(l2_height) { return (*l2_height, state_root.clone(), *l1_height, *l2_total); }
 				}
 			}
 		}
 		(0, crate::transaction::L2_GENESIS_ROOT.to_string(), 0, 0)
 	}
 
-	// Racine de l'ARGENT du dernier ancrage d'un L2 (arbre vide avant le premier ancrage)
+	// Racine de l'ARGENT du dernier ancrage VALIDE d'un L2 (arbre vide avant le premier ancrage)
 	pub fn last_utxo_root(&self, l2_name: &str) -> crate::l2tree::TreeRoot {
+		let voided = self.voided_anchors(l2_name);
 		for i in (0..=self.current_height).rev() {
 			let Some(b) = self.get_block_by_height(i) else { continue };
 			for tx in b.transactions.iter().rev() {
-				if let TransactionType::L2Anchor { l2_name: name, utxo_root, .. } = &tx.tx_type {
-					if name == l2_name { return utxo_root.clone(); }
+				if let TransactionType::L2Anchor { l2_name: name, l2_height, utxo_root, .. } = &tx.tx_type {
+					if name == l2_name && !voided.contains(l2_height) { return utxo_root.clone(); }
 				}
 			}
 		}
 		crate::l2tree::L2Tree::new().root()
 	}
 
+	// Numéro du prochain ancrage d'un L2 : le plus haut JAMAIS gravé + 1. Un numéro annulé ne resservira pas :
+	// (L2, numéro) désigne un seul ancrage, et ses identifiants UNPEG_ restent uniques.
+	pub fn next_anchor_height(&self, l2_name: &str) -> u64 {
+		let mut max = 0;
+		for i in 0..=self.current_height {
+			let Some(b) = self.get_block_by_height(i) else { continue };
+			for tx in &b.transactions {
+				if let TransactionType::L2Anchor { l2_name: name, l2_height, .. } = &tx.tx_type {
+					if name == l2_name { max = max.max(*l2_height); }
+				}
+			}
+		}
+		max + 1
+	}
+
 	// Réserve du pont d'un L2 = dépôts L2BridgeLock jusqu'au bloc L1 `up_to` inclus − TOUS les retraits déjà payés
 	pub fn bridge_reserve(&self, l2_name: &str, up_to: u64) -> u64 {
 		let official_bridge_address = format!("BRIDGE_L2_{}", l2_name);
+		let voided = self.voided_anchors(l2_name); // retraits annulés : jamais payés, l'argent reste au pont
 		let (mut deposits, mut withdrawn) = (0u64, 0u64);
 		for i in 0..=self.current_height {
 			let Some(b) = self.get_block_by_height(i) else { continue };
@@ -222,8 +416,12 @@ impl Blockchain {
 							if o.stealth_address == official_bridge_address { deposits = deposits.saturating_add(o.amount); }
 						}
 					}
-					TransactionType::L2Anchor { l2_name: name, unpeg, .. } if name == l2_name => {
+					TransactionType::L2Anchor { l2_name: name, l2_height, unpeg, .. } if name == l2_name && !voided.contains(l2_height) => {
 						for o in tx.outputs.iter().take(*unpeg as usize) { withdrawn = withdrawn.saturating_add(o.amount); }
+					}
+					// 4a-2 : une sortie de secours paie sa sortie ET ses frais avec la réserve du pont
+					TransactionType::L2Exit { l2_name: name, .. } if name == l2_name => {
+						withdrawn = withdrawn.saturating_add(tx.outputs.iter().fold(tx.fee, |acc, o| acc.saturating_add(o.amount)));
 					}
 					_ => {}
 				}
@@ -259,13 +457,17 @@ impl Blockchain {
 	// Ce que la chaîne sait de l'ancrage #l2_height d'un L2, pour le juge des contestations,
 	// avec la hauteur du bloc L1 qui le contient. None : cet ancrage n'existe pas.
 	pub fn anchor_view(&self, l2_name: &str, l2_height: u64) -> Option<(u64, crate::l2fraud::AnchorView)> {
-		let mut prev: Option<(crate::l2tree::TreeRoot, u64)> = None; // (utxo_root, l1_height) de l'ancrage précédent
+		let voided = self.voided_anchors(l2_name);
+		let mut prev: Option<(crate::l2tree::TreeRoot, u64)> = None; // (utxo_root, l1_height) du dernier ancrage VALIDE en dessous
 		for i in 0..=self.current_height {
 			let Some(b) = self.get_block_by_height(i) else { continue };
 			for tx in &b.transactions {
 				let TransactionType::L2Anchor { l2_name: name, l2_height: h, l1_height, utxo_root, trace_root, unpeg, .. } = &tx.tx_type else { continue };
 				if name != l2_name { continue; }
-				if *h < l2_height { prev = Some((utxo_root.clone(), *l1_height)); continue; }
+				if *h < l2_height {
+					if !voided.contains(h) { prev = Some((utxo_root.clone(), *l1_height)); }
+					continue;
+				}
 				if *h > l2_height { return None; }
 				let (prev_utxo_root, prev_deposits) = match &prev {
 					Some((r, l1)) => (r.clone(), self.l2_deposits(l2_name, *l1).len() as u64),
@@ -284,23 +486,206 @@ impl Blockchain {
 		None
 	}
 
-	// Règle ANCRAGE L2 unique : utilisée par validate, prepare, la mempool et la purge.
+		// Ancrages d'un L2 annulés : celui qu'une contestation a condamné ET tous ceux déjà construits par-dessus.
+	// Seules des contestations PROUVÉES entrent dans la chaîne : leur présence suffit.
+	pub fn voided_anchors(&self, l2_name: &str) -> HashSet<u64> {
+		self.voided().into_keys().filter(|(n, _)| n == l2_name).map(|(_, h)| h).collect()
+	}
+
+	// Tous les ancrages annulés, tous L2 confondus : (L2, numéro) → identifiants de ses retraits UNPEG_.
+	// Les ancrages d'un bloc sont comptés AVANT ses contestations : validés sans elles, ils prolongent l'ancrage condamné.
+	fn voided(&self) -> std::collections::HashMap<(String, u64), Vec<String>> {
+		let mut seen: Vec<((String, u64), Vec<String>)> = Vec::new();
+		let mut voided = std::collections::HashMap::new();
+		for i in 0..=self.current_height {
+			let Some(b) = self.get_block_by_height(i) else { continue };
+			for tx in &b.transactions {
+				if let TransactionType::L2Anchor { l2_name, l2_height, unpeg, .. } = &tx.tx_type {
+					let ids = tx.outputs.iter().take(*unpeg as usize).map(|o| o.kyber_capsule.clone()).collect();
+					seen.push(((l2_name.clone(), *l2_height), ids));
+				}
+			}
+			for tx in &b.transactions {
+				if let TransactionType::L2Challenge { l2_name, l2_height, .. } = &tx.tx_type {
+					for (key, ids) in &seen {
+						if &key.0 == l2_name && key.1 >= *l2_height { voided.insert(key.clone(), ids.clone()); }
+					}
+				}
+			}
+		}
+		voided
+	}
+
+	// 4a-1 : GEL D'UN L2, DÉFINITIF. Sans ancrage VALIDE depuis L2_FREEZE_BLOCKS blocs (depuis son premier dépôt s'il n'a jamais
+	// été ancré), le L2 est gelé : plus aucun ancrage ni dépôt, ses fonds ne sortent plus que par la sortie de secours.
+	// Définitif : un séquenceur qui reviendrait ancrer après des sorties ferait sortir deux fois le même argent.
+	// L2_FREEZE_BLOCKS > UNPEG_DELAY_BLOCKS : au gel, le dernier ancrage n'est plus contestable, son état est final.
+	pub fn l2_frozen(&self, l2_name: &str, next_height: u64) -> bool {
+		let voided = self.voided_anchors(l2_name);
+		let bridge = format!("BRIDGE_L2_{}", l2_name);
+		let (mut last_anchor, mut first_deposit) = (None, None);
+		for i in 0..=self.current_height {
+			let Some(b) = self.get_block_by_height(i) else { continue };
+			for tx in &b.transactions {
+				match &tx.tx_type {
+					TransactionType::L2Anchor { l2_name: n, l2_height, .. } if n == l2_name && !voided.contains(l2_height) => last_anchor = Some(i),
+					TransactionType::L2BridgeLock { l2_target_name, .. } if l2_target_name == l2_name && first_deposit.is_none()
+						&& tx.outputs.first().map_or(false, |o| o.stealth_address == bridge) => first_deposit = Some(i),
+					_ => {}
+				}
+			}
+		}
+		last_anchor.or(first_deposit).map_or(false, |since| next_height >= since + L2_FREEZE_BLOCKS)
+	}
+
+	// 4a-1 : règle DÉPÔT unique (validate, prepare, la mempool et la purge) : jamais de dépôt vers un L2 gelé
+	pub fn check_deposit_tx(&self, tx: &Transaction, next_height: u64) -> Result<(), String> {
+		let TransactionType::L2BridgeLock { l2_target_name, .. } = &tx.tx_type else { return Ok(()) };
+		if self.l2_frozen(l2_target_name, next_height) {
+			return Err(format!("❌ DÉPÔT : '{}' est gelé, il n'accepte plus aucun dépôt.", l2_target_name));
+		}
+		Ok(())
+	}
+
+	// 4a-2 : règle SORTIE DE SECOURS unique (validate, prepare, la mempool et la purge).
+	// Recevable seulement si le L2 est GELÉ (son dernier état est final, plus rien ne bouge), pour :
+	//   - une sortie de l'arbre final : feuille + chemin dans le utxo_root du dernier ancrage valide
+	//   - un dépôt en attente : fait après la hauteur L1 couverte par ce dernier ancrage (jamais entré dans le L2)
+	// La sortie appartient au signataire (can_spend, même règle que partout) et paie EXACTEMENT l'unique sortie + les frais.
+	// Une seule fois par sortie : le marqueur L2EXIT_ passe par one_time_keys (spent_key_images, bloc, mempool).
+	pub fn check_exit_tx(&self, tx: &Transaction, next_height: u64) -> Result<(), String> {
+		let TransactionType::L2Exit { l2_name, proof, deposit, owner_otp } = &tx.tx_type else { return Ok(()) };
+		if !self.l2_frozen(l2_name, next_height) {
+			return Err(format!("❌ SORTIE DE SECOURS : '{}' n'est pas gelé, ses retraits passent par son séquenceur.", l2_name));
+		}
+		let exited = match proof {
+			Some((leaf, path)) => {
+				if !crate::l2tree::verify_member(&self.last_utxo_root(l2_name), leaf, path) {
+					return Err(format!("❌ SORTIE DE SECOURS : la sortie {} n'est pas dans l'état final de '{}'.", leaf.id(), l2_name));
+				}
+				leaf.output.clone()
+			}
+			None => {
+				let (_, _, last_l1, _) = self.last_anchor(l2_name);
+				let covered = self.l2_deposits(l2_name, last_l1).len() as u64;
+				if *deposit < covered {
+					return Err(format!("❌ SORTIE DE SECOURS : le dépôt #{} est entré dans '{}' : prouvez sa feuille.", deposit, l2_name));
+				}
+				self.l2_deposits(l2_name, self.current_height).get(*deposit as usize).cloned()
+					.ok_or_else(|| format!("❌ SORTIE DE SECOURS : aucun dépôt #{} vers '{}'.", deposit, l2_name))?
+			}
+		};
+		let owner = tx.owners.first().ok_or("❌ SORTIE DE SECOURS : preuve de propriété absente.")?;
+		if !crate::transaction::can_spend(&exited, &owner.root, owner_otp) {
+			return Err(format!("❌ SORTIE DE SECOURS : la sortie {} n'appartient pas au signataire.", exited.kyber_capsule));
+		}
+		if tx.outputs.first().and_then(|o| o.amount.checked_add(tx.fee)) != Some(exited.amount) {
+			return Err(format!("❌ SORTIE DE SECOURS : sortie + frais doivent valoir exactement {} Flames.", exited.amount));
+		}
+		let reserve = self.bridge_reserve(l2_name, self.current_height);
+		if exited.amount > reserve {
+			return Err(format!("❌ SORTIE DE SECOURS : {} Flames demandés, la réserve de '{}' n'en a que {}.", exited.amount, l2_name, reserve));
+		}
+		Ok(())
+	}
+
+	// Règle CONTESTATION unique : utilisée par validate, prepare, la mempool et la purge.
+	// Une révélation n'est recevable que si :
+	//   1. son engagement (preuve + dénonciateur) est DÉJÀ gravé : personne n'a pu la recopier
+	//   2. l'ancrage visé existe et n'est pas déjà annulé
+	//   3. sa fenêtre est ouverte : ses retraits sont encore immatures
+	//   4. le juge, avec ce que SA chaîne sait de l'ancrage, déclare la fraude prouvée
+	// `next_height` : hauteur du bloc qui contiendra la révélation.
+	pub fn check_challenge_tx(&self, tx: &Transaction, next_height: u64, challenged_in_block: &mut HashSet<(String, u64)>) -> Result<(), String> {
+		let TransactionType::L2Challenge { l2_name, l2_height, proof, reporter } = &tx.tx_type else { return Ok(()) };
+		let key = (l2_name.clone(), *l2_height);
+		if challenged_in_block.contains(&key) {
+			return Err(format!("❌ CONTESTATION : l'ancrage '{}' #{} est déjà contesté dans ce bloc.", l2_name, l2_height));
+		}
+		let proof: crate::l2fraud::FraudProof = bincode::deserialize(proof).map_err(|_| "❌ CONTESTATION : preuve illisible.")?;
+
+		// 1. L'engagement est gravé AVANT la révélation
+		let c = crate::l2fraud::commitment(&proof, reporter);
+		let committed = (0..=self.current_height).any(|i| self.get_block_by_height(i).map_or(false, |b| b.transactions.iter()
+			.any(|t| matches!(&t.tx_type, TransactionType::L2ChallengeCommit { commitment } if *commitment == c))));
+		if !committed {
+			return Err("❌ CONTESTATION : aucun engagement gravé pour cette preuve et ce dénonciateur.".into());
+		}
+
+		// 2. et 3. Un ancrage qui existe, pas encore annulé, dans sa fenêtre
+		let (at, view) = self.anchor_view(l2_name, *l2_height)
+			.ok_or_else(|| format!("❌ CONTESTATION : l'ancrage '{}' #{} n'existe pas.", l2_name, l2_height))?;
+		if self.voided_anchors(l2_name).contains(l2_height) {
+			return Err(format!("❌ CONTESTATION : l'ancrage '{}' #{} est déjà annulé.", l2_name, l2_height));
+		}
+		if next_height >= at + UNPEG_DELAY_BLOCKS {
+			return Err(format!("❌ CONTESTATION : fenêtre close pour '{}' #{} (ancré au bloc {}).", l2_name, l2_height, at));
+		}
+
+		// 4. Le verdict : les dépôts réels sont ceux que l'ancrage couvre
+		let mut deposits = self.l2_deposits(l2_name, self.current_height);
+		deposits.truncate(view.deposit_count as usize);
+		crate::l2fraud::judge(&view, &proof, &|k| deposits.get(k as usize).cloned())
+			.map_err(|r| format!("❌ CONTESTATION REJETÉE : {}", r))?;
+
+		// 5. La caution du séquenceur condamné (celui qui a SIGNÉ l'ancrage) est saisie en entier :
+		//    ses cautions actives sont les PREMIÈRES entrées, triées par identifiant, et aucune autre entrée n'est une caution ;
+		//    sortie 0 = 1 % au dénonciateur, sortie 1 = 99 % au loto. Le reste de la TX appartient au dénonciateur.
+		let signer = self.anchor_signer(l2_name, *l2_height);
+		let mut seized: Vec<(String, u64)> = self.active_stakes(l2_name).into_iter()
+			.filter(|(_, (r, _))| Some(r) == signer.as_ref()).map(|(id, (_, a))| (id, a)).collect();
+		seized.sort();
+		let stake_inputs = tx.inputs.iter()
+			.filter(|i| self.find_utxo(&i.utxo_id).map_or(false, |o| o.stealth_address.starts_with("L2_STAKE_"))).count();
+		if stake_inputs != seized.len() || tx.inputs.len() < seized.len()
+			|| tx.inputs.iter().zip(&seized).any(|(i, (id, a))| &i.utxo_id != id || i.amount != *a) {
+			return Err("❌ CONTESTATION : la caution du séquenceur condamné doit être saisie en entier (premières entrées).".into());
+		}
+		let total: u64 = seized.iter().map(|(_, a)| *a).sum();
+		if total > 0 {
+			let prime = total / 100;
+			let paid = |o: Option<&TransactionOutput>, addr: &str, amount: u64|
+				o.map_or(false, |o| o.stealth_address == addr && o.amount == amount && o.aes_vault == amount.to_string());
+			if !paid(tx.outputs.get(0), reporter, prime) || !paid(tx.outputs.get(1), "LOTTERY_RESERVE", total - prime) {
+				return Err(format!("❌ CONTESTATION : caution saisie de {} Flames → sortie 0 : {} au dénonciateur, sortie 1 : {} au loto.",
+					total, prime, total - prime));
+			}
+		}
+
+		challenged_in_block.insert(key); // seulement si tout est OK
+		Ok(())
+	}
+
+	// Règle ANCRAGE L2 unique : utilisée par validate, prepare, la mempool et la purge.la purge.
 	// 1 ancrage par L2 et par bloc, chaîné au précédent, retraits ≤ réserve, total 1:1 avec la réserve restante,
 	// signé par UNE feuille hypertree du séquenceur élu (brûlée via Transaction::one_time_keys).
 	pub fn check_anchor_tx(&self, tx: &Transaction, anchored_in_block: &mut HashSet<String>) -> Result<(), String> {
-		let TransactionType::L2Anchor { l2_name, l2_height, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, sequencer_signature, unpeg } = &tx.tx_type else {
+		self.check_anchor(tx, anchored_in_block, true)
+	}
+
+	// `with_data = false` : UNIQUEMENT pour un ancrage enterré sous L2_DATA_RETENTION_BLOCKS blocs de preuve de travail déjà
+	// vérifiée, arrivé élagué (synchronisation d'un vieux bloc) : sa fenêtre de contestation est close depuis longtemps.
+	fn check_anchor(&self, tx: &Transaction, anchored_in_block: &mut HashSet<String>, with_data: bool) -> Result<(), String> {
+		let TransactionType::L2Anchor { l2_name, l2_height, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, sequencer_signature, unpeg, steps } = &tx.tx_type else {
 			return Ok(());
 		};
+
+		// 0. (4a-1) Un L2 gelé n'accepte plus jamais d'ancrage
+		if self.l2_frozen(l2_name, self.current_height + 1) {
+			return Err(format!("❌ ANCRAGE : '{}' est gelé (aucun ancrage valide depuis {} blocs) : ses fonds sortent par la sortie de secours.", l2_name, L2_FREEZE_BLOCKS));
+		}
 
 		// 1. Un seul ancrage par L2 et par bloc
 		if anchored_in_block.contains(l2_name) {
 			return Err(format!("❌ ANCRAGE : un seul ancrage de '{}' par bloc.", l2_name));
 		}
 
-		// 2. Ancrages chaînés : il prolonge EXACTEMENT le dernier ancrage gravé (ni fourche, ni rejeu)
+		// 2. Ancrages chaînés : il prolonge EXACTEMENT le dernier ancrage VALIDE (ni fourche, ni rejeu),
+		//    sous le numéro qui suit le plus haut jamais gravé (un numéro annulé ne resservira pas)
 		let (last_height, last_root, last_l1, _) = self.last_anchor(l2_name);
-		if *l2_height != last_height + 1 || prev_root != &last_root {
-			return Err(format!("❌ ANCRAGE : '{}' doit prolonger l'ancrage #{} (reçu #{} sur une autre racine).", l2_name, last_height, l2_height));
+		let expected = self.next_anchor_height(l2_name);
+		if *l2_height != expected || prev_root != &last_root {
+			return Err(format!("❌ ANCRAGE : '{}' #{} doit prolonger l'ancrage valide #{} (reçu #{}).", l2_name, expected, last_height, l2_height));
 		}
 
 		// 3. Les dépôts couverts ne reculent jamais et existent déjà sur le L1
@@ -355,13 +740,49 @@ impl Blockchain {
 			return Err("❌ FRAUDE VRF : l'ancrage n'est pas signé par le séquenceur élu.".into());
 		}
 
+		// Ancrage enterré, étapes élaguées (3c-3) : il n'y a plus rien à publier ni à juger
+		if !with_data {
+			anchored_in_block.insert(l2_name.clone());
+			return Ok(());
+		}
+
+		// 7. Disponibilité des données (option A) : les étapes sont PUBLIÉES avec l'ancrage, sans octet de trop,
+		//    et ce sont EXACTEMENT celles que trace_root engage. Sans elles, personne ne pourrait contester : invalide.
+		if steps.len() > MAX_BLOCK_L2_DATA_BYTES {
+			return Err(format!("❌ ANCRAGE : {} octets d'étapes, {} max par bloc.", steps.len(), MAX_BLOCK_L2_DATA_BYTES));
+		}
+		let published: Vec<crate::l2trace::Step> = bincode::deserialize(steps)
+			.map_err(|_| format!("❌ ANCRAGE : les étapes de '{}' #{} sont absentes ou illisibles.", l2_name, l2_height))?;
+		if bincode::serialized_size(&published).ok() != Some(steps.len() as u64) {
+			return Err("❌ ANCRAGE : encodage des étapes non canonique (octets en trop).".into());
+		}
+		if crate::l2trace::trace_root(&published) != *trace_root {
+			return Err(format!("❌ ANCRAGE : les étapes publiées de '{}' #{} ne correspondent pas à trace_root.", l2_name, l2_height));
+		}
+
+		// 8. Vérifications STRUCTURELLES (3c-2) : la trace part du dernier ancrage valide, ses étapes s'enchaînent,
+		//    elle arrive à cet ancrage, chaque dépôt est celui du L1 et chaque retrait celui de la trace.
+		//    Seule la validité interne d'une étape (BadStep) reste aux contestations.
+		let deposits = self.l2_deposits(l2_name, *l1_height);
+		let view = crate::l2fraud::AnchorView {
+			utxo_root: utxo_root.clone(),
+			trace_root: trace_root.clone(),
+			prev_utxo_root: self.last_utxo_root(l2_name),
+			prev_deposits: self.l2_deposits(l2_name, last_l1).len() as u64,
+			deposit_count: deposits.len() as u64,
+			withdrawals: withdrawals.to_vec(),
+		};
+		crate::l2fraud::check_structure(&view, &published, &|k| deposits.get(k as usize).cloned())
+			.map_err(|r| format!("❌ ANCRAGE '{}' #{} : trace incohérente ({}).", l2_name, l2_height, r))?;
+
 		anchored_in_block.insert(l2_name.clone()); // seulement si tout est OK
 		Ok(())
 	}
 
 	// Règle UNSTAKE unique : utilisée par validate, prepare et la mempool
 	// La caution désigne elle-même la clé qui peut la retirer : sortie "L2_STAKE_<clé WOTS+ de retrait>"
-	pub fn check_unstake_tx(&self, tx: &Transaction) -> Result<(), String> {
+	// `l2_in_block` : les L2 déjà ancrés OU unstakés dans ce bloc (le même ensemble que check_anchor_tx)
+	pub fn check_unstake_tx(&self, tx: &Transaction, next_height: u64, l2_in_block: &mut HashSet<String>) -> Result<(), String> {
 		let l2_name = match &tx.tx_type {
 			TransactionType::L2Unstake { l2_name } => l2_name,
 			_ => return Ok(()),
@@ -374,19 +795,34 @@ impl Blockchain {
 		};
 		let lock_id = &tx.inputs[0].utxo_id;
 		let expected_addr = format!("L2_STAKE_{}", signer);
+		// 1. La caution existe, pour ce L2 et cette clé de retrait : on en lit la racine R du séquenceur
+		let mut root = None;
 		for i in 0..=self.current_height {
-			if let Some(b) = self.get_block_by_height(i) {
-				for past_tx in &b.transactions {
-					if let TransactionType::L2Stake { l2_name: staked_name, .. } = &past_tx.tx_type {
-						if staked_name == l2_name
-							&& past_tx.outputs.iter().any(|o| &o.kyber_capsule == lock_id && o.stealth_address == expected_addr) {
-							return Ok(());
-						}
+			let Some(b) = self.get_block_by_height(i) else { continue };
+			for past_tx in &b.transactions {
+				if let TransactionType::L2Stake { l2_name: staked_name, sequencer_pubkey } = &past_tx.tx_type {
+					if staked_name == l2_name
+						&& past_tx.outputs.iter().any(|o| &o.kyber_capsule == lock_id && o.stealth_address == expected_addr) {
+						root = crate::transaction::decode32(sequencer_pubkey);
 					}
 				}
 			}
 		}
-		Err(format!("❌ UNSTAKE : aucune caution '{}' verrouillée pour la clé {}…", l2_name, signer.get(0..16).unwrap_or(&signer)))
+		let root = root.ok_or_else(|| format!("❌ UNSTAKE : aucune caution '{}' verrouillée pour la clé {}…", l2_name, signer.get(0..16).unwrap_or(&signer)))?;
+
+		// 2. Tant qu'un ancrage signé par R est contestable, sa caution reste saisissable
+		if let Some(at) = self.last_anchor_block_by(l2_name, &root) {
+			if next_height < at + UNPEG_DELAY_BLOCKS {
+				return Err(format!("❌ UNSTAKE : un ancrage signé par ce séquenceur (bloc {}) reste contestable jusqu'au bloc {}.", at, at + UNPEG_DELAY_BLOCKS));
+			}
+		}
+
+		// 3. Jamais un ancrage et un unstake du même L2 dans le même bloc (l'ancrage n'est pas encore gravé, l'étape 2 ne le voit pas)
+		if l2_in_block.contains(l2_name) {
+			return Err(format!("❌ UNSTAKE : '{}' est déjà ancré ou unstaké dans ce bloc.", l2_name));
+		}
+		l2_in_block.insert(l2_name.clone()); // seulement si tout est OK
+		Ok(())
 	}
 	
 	// Règle PROPRIÉTÉ unique : utilisée par validate (L1 + L2), prepare et la mempool
@@ -397,6 +833,9 @@ impl Blockchain {
 		for input in &tx.inputs {
 			let proof = tx.owners.get(input.owner as usize).ok_or("❌ PROPRIÉTÉ : input sans preuve de propriété.")?;
 			let utxo = self.find_utxo(&input.utxo_id).ok_or(format!("❌ PROPRIÉTÉ : UTXO introuvable ({})", input.utxo_id))?;
+			// Contestation : la caution saisie n'appartient pas au dénonciateur. check_challenge_tx (toujours appelée avec
+			// cette règle sur le L1) vérifie que c'est EXACTEMENT celle du condamné, et où va l'argent.
+			if matches!(tx.tx_type, TransactionType::L2Challenge { .. }) && utxo.stealth_address.starts_with("L2_STAKE_") { continue; }
 			if !crate::transaction::can_spend(&utxo, &proof.root, &input.owner_otp) {
 				return Err(format!("❌ PROPRIÉTÉ : l'input {}… n'appartient pas au signataire.", input.utxo_id.get(0..16).unwrap_or(&input.utxo_id)));
 			}
@@ -425,6 +864,8 @@ impl Blockchain {
 				}
 			}
 		}
+		// Retraits d'un ancrage annulé : JAMAIS dépensables (annulés avant maturité, la fenêtre de contestation le garantit)
+		set.extend(self.voided().into_values().flatten());
 		set
 	}
 
@@ -454,12 +895,365 @@ impl Blockchain {
         let value = bincode::serialize(block).map_err(|e| WattError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?;
         
         self.db.insert(&key, value).map_err(|e| WattError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?;
+        self.prune_l2_data(block.header.index); // 3c-3 : le bloc qui sort de la rétention perd ses étapes
+        self.index_header(&block.header);       // 3c-4b-2 : son en-tête entre dans l'index (avec le travail cumulé)
+        self.set_hash_at(block.header.index, &block.header.hash); // 3c-4b-3a : hauteur → hash de la chaîne active
         self.db.flush().map_err(|e| WattError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?;
         
         self.current_height = block.header.index;
         Ok(())
     }
     
+	// ==========================================
+    // 3c-4b-2 : INDEX DES EN-TÊTES (arbre "headers", clé = hash)
+    // ==========================================
+    pub fn header_entry(&self, hash: &str) -> Option<HeaderEntry> {
+        let v = self.db.open_tree("headers").ok()?.get(hash.as_bytes()).ok()??;
+        bincode::deserialize(&v).ok()
+    }
+
+    /// Travail cumulé de NOTRE chaîne active : un seul accès (avant : toute la chaîne relue, corps compris)
+    pub fn chain_work(&self) -> BigUint {
+        self.header_entry(&self.get_last_block().header.hash).map(|e| e.work()).unwrap_or_default()
+    }
+
+    /// Inscrit l'en-tête d'un bloc VALIDÉ. Sans parent indexé (impossible pour un bloc validé), rien n'est écrit.
+    fn index_header(&self, h: &BlockHeader) {
+        let entry = if h.index == 0 {
+            HeaderEntry::genesis(h.clone())
+        } else {
+            let Some(parent) = self.header_entry(&h.previous_hash) else { return };
+            let Some(target) = BigUint::parse_bytes(h.target_hex.as_bytes(), 16) else { return };
+            HeaderEntry { header: h.clone(), work: (parent.work() + block_work(&target)).to_bytes_be() }
+        };
+        if let (Ok(tree), Ok(v)) = (self.db.open_tree("headers"), bincode::serialize(&entry)) {
+            let _ = tree.insert(h.hash.as_bytes(), v);
+        }
+    }
+
+    /// Base d'avant 3c-4b-2 (ou index perdu) : on le reconstruit une fois, depuis les blocs
+    fn rebuild_header_index_if_missing(&self) {
+        let tip = self.get_last_block().header.hash;
+        if self.header_entry(&tip).is_some() && self.hash_at(self.current_height).as_deref() == Some(tip.as_str()) { return; }
+        println!("🗂️ [INDEX] Reconstruction de l'index des en-têtes ({} blocs)...", self.current_height + 1);
+        for h in 0..=self.current_height {
+            if let Some(b) = self.get_block_by_height(h) {
+                self.index_header(&b.header);
+                self.set_hash_at(h, &b.header.hash);
+            }
+        }
+        let _ = self.db.flush();
+    }
+
+    // ==========================================
+    // 3c-4b-3a : CHAÎNE ACTIVE PAR HAUTEUR (arbre "chain_hashes") ET SYNCHRO DES EN-TÊTES
+    // ==========================================
+    /// Au-dessus de la tête, une entrée périmée (branche abandonnée) peut traîner : on l'ignore
+    fn set_hash_at(&self, height: u64, hash: &str) {
+        if let Ok(t) = self.db.open_tree("chain_hashes") { let _ = t.insert(height.to_be_bytes(), hash.as_bytes()); }
+    }
+
+    /// Hash du bloc de NOTRE chaîne active à cette hauteur (sans relire le bloc)
+    pub fn hash_at(&self, height: u64) -> Option<String> {
+        if height > self.current_height { return None; }
+        let v = self.db.open_tree("chain_hashes").ok()?.get(height.to_be_bytes()).ok()??;
+        String::from_utf8(v.to_vec()).ok()
+    }
+
+    /// L'entrée d'un en-tête, s'il est sur NOTRE chaîne active
+    fn on_active_chain(&self, hash: &str) -> Option<HeaderEntry> {
+        let e = self.header_entry(hash)?;
+        (self.hash_at(e.header.index).as_deref() == Some(hash)).then_some(e)
+    }
+
+    /// Localisateurs : 10 hashes denses depuis la tête, puis un pas qui double, et toujours le genesis
+    pub fn locators(&self) -> Vec<String> {
+        let (mut out, mut h, mut step) = (Vec::new(), self.current_height, 1u64);
+        loop {
+            if let Some(x) = self.hash_at(h) { out.push(x); }
+            if h == 0 { break; }
+            if out.len() >= 10 { step *= 2; }
+            h = h.saturating_sub(step);
+        }
+        out
+    }
+
+    /// Répondeur GetHeaders : au plus `max` en-têtes de NOTRE chaîne active, après le premier localisateur qu'on y trouve
+    /// (aucun : depuis le genesis). Lus dans l'index : aucun corps de bloc n'est relu.
+    pub fn headers_after(&self, locators: &[String], max: usize) -> Vec<BlockHeader> {
+        let start = locators.iter().take(64).find_map(|l| self.on_active_chain(l)).map_or(0, |e| e.header.index);
+        ((start + 1)..=self.current_height).take(max)
+            .filter_map(|h| self.hash_at(h).and_then(|x| self.header_entry(&x)))
+            .map(|e| e.header).collect()
+    }
+
+    /// Ouvre une branche dont le premier en-tête a pour parent `parent_hash`. None : parent hors de notre chaîne active (on ignore).
+    pub fn start_header_sync(&self, parent_hash: &str) -> Option<HeaderSync> {
+        let ancestor = self.on_active_chain(parent_hash)?;
+        let from = ancestor.header.index.saturating_sub(FENETRE_DIFFICULTY as u64 - 1);
+        let context = (from..=ancestor.header.index)
+            .map(|h| self.hash_at(h).and_then(|x| self.header_entry(&x)).map(|e| e.header))
+            .collect::<Option<std::collections::VecDeque<_>>>()?;
+        Some(HeaderSync { ancestor: ancestor.header.index, tip: ancestor, context, pending: Vec::new() })
+    }
+
+    /// La branche, pénalité de réorganisation comprise, pèse-t-elle plus que notre chaîne ?
+    pub fn branch_is_heavier(&self, sync: &HeaderSync) -> bool {
+        penalized_work(sync.tip.work(), self.current_height.saturating_sub(sync.ancestor)) > self.chain_work()
+    }
+
+    /// Branche plus lourde : ses en-têtes vérifiés passent de la mémoire à l'index (faits immuables)
+    pub fn store_branch(&self, sync: &mut HeaderSync) {
+        if let Ok(t) = self.db.open_tree("headers") {
+            for e in sync.pending.drain(..) {
+                if let Ok(v) = bincode::serialize(&e) { let _ = t.insert(e.header.hash.as_bytes(), v); }
+            }
+        }
+        let _ = self.db.flush();
+    }
+
+    // ==========================================
+    // 3c-4c : CORPS DE BLOCS PAR LOTS
+    // ==========================================
+    /// Répondeur GetBlocks : les blocs de NOTRE chaîne active après `from`, tant que le lot tient dans `max_bytes`
+    /// (toujours au moins 1 bloc). `from` hors de notre chaîne active : rien.
+    pub fn blocks_after(&self, from: &str, max_bytes: usize) -> Vec<Block> {
+        let Some(start) = self.on_active_chain(from) else { return Vec::new() };
+        let (mut out, mut total) = (Vec::new(), 0usize);
+        for h in (start.header.index + 1)..=self.current_height {
+            let Some(b) = self.get_block_by_height(h) else { break };
+            let size = bincode::serialized_size(&b).unwrap_or(u64::MAX) as usize;
+            if !out.is_empty() && total.saturating_add(size) > max_bytes { break; }
+            total = total.saturating_add(size);
+            out.push(b);
+        }
+        out
+    }
+
+    /// 3c-4d-3 : répondeur SyncRequest. Les microblocs APRÈS `last_index`, lus à partir de lui seulement (clé big-endian =
+    /// ordre de l'index), au plus `max_bytes`, et toujours au moins un (un microbloc fait ≤ 2 Mo : la trame tient toujours)
+    pub fn micro_blocks_after(&self, last_index: u64, max_bytes: usize) -> Vec<crate::block::MicroBlock> {
+        let (Ok(l2), Some(start)) = (self.db.open_tree("l2_blocks"), last_index.checked_add(1)) else { return Vec::new() };
+        let (mut out, mut total) = (Vec::new(), 0usize);
+        for (_, v) in l2.range(start.to_be_bytes()..).filter_map(|r| r.ok()) {
+            if !out.is_empty() && total.saturating_add(v.len()) > max_bytes { break; }
+            let Ok(mb) = bincode::deserialize::<crate::block::MicroBlock>(&v) else { break };
+            total = total.saturating_add(v.len());
+            out.push(mb);
+        }
+        out
+    }
+
+    /// Un corps reçu en synchro est-il EXACTEMENT celui de son en-tête déjà vérifié, et prolonge-t-il `parent_hash` ?
+    /// Contrôles sans état, avant toute validation des transactions : un écart est un mensonge du pair.
+    pub fn check_body(&self, block: &Block, parent_hash: &str) -> Result<(), String> {
+        if block.header.previous_hash != parent_hash { return Err("le corps ne prolonge pas le précédent".into()); }
+        let e = self.header_entry(&block.header.hash).ok_or("en-tête absent de l'index (non vérifié)")?;
+        if e.header.pow_data() != block.header.pow_data() { return Err("en-tête ≠ celui de l'index".into()); }
+        if block.header.tx_root != block.calculate_tx_root() { return Err("transactions ≠ tx_root de l'en-tête".into()); }
+        if !block.coinbase_matches_header() { return Err("coinbase ≠ mineur de l'en-tête".into()); }
+        Ok(())
+    }
+
+    /// Plan de bascule vers la branche dont `tip_hash` est la tête (lu dans l'index, aucun corps relu).
+    /// None : tête inconnue, déjà sur notre chaîne, ou branche jamais plus lourde que la nôtre.
+    pub fn branch_plan(&self, tip_hash: &str) -> Option<BranchPlan> {
+        let (mut path, mut cur) = (Vec::new(), self.header_entry(tip_hash)?);
+        while self.hash_at(cur.header.index).as_deref() != Some(cur.header.hash.as_str()) {
+            path.push(cur.header.hash.clone());
+            cur = self.header_entry(&cur.header.previous_hash)?;
+        }
+        path.reverse();
+        let ancestor = cur.header.index;
+        let (depth, ours) = (self.current_height.saturating_sub(ancestor), self.chain_work());
+        let switch = path.iter().find_map(|h| {
+            let e = self.header_entry(h)?;
+            (penalized_work(e.work(), depth) > ours).then_some(e.header.index)
+        })?;
+        Some(BranchPlan { ancestor, path, switch })
+    }
+
+    /// Corps d'une branche reçu AVANT la bascule : rangé sur disque (arbre "branch_bodies"), jamais en mémoire
+    pub fn stash_body(&self, block: &Block) -> Result<(), String> {
+        let t = self.db.open_tree("branch_bodies").map_err(|e| e.to_string())?;
+        let v = bincode::serialize(block).map_err(|e| e.to_string())?;
+        t.insert(block.header.hash.as_bytes(), v).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Branche abandonnée : ses corps rangés sont oubliés
+    pub fn clear_branch_bodies(&self) {
+        if let Ok(t) = self.db.open_tree("branch_bodies") { let _ = t.clear(); }
+    }
+
+    /// Retour à `height` : les blocs au-dessus quittent la chaîne active (cible et dépenses à recalculer par l'appelant)
+    fn truncate_to(&mut self, height: u64) {
+        for h in (height + 1)..=self.current_height { let _ = self.db.remove(h.to_be_bytes()); }
+        let _ = self.db.flush();
+        self.current_height = height;
+    }
+
+    /// Remet notre ancienne chaîne (sauvegardée dans "stale_blocks") au-dessus de l'ancêtre, puis oublie la sauvegarde
+    fn restore_stale(&mut self, ancestor: u64) {
+        self.restore_stale_l2(); // 3c-4d-2 : les microblocs mis de côté reviennent AVANT les blocs (stale_l2 jamais seul)
+        self.truncate_to(ancestor);
+        if let Ok(t) = self.db.open_tree("stale_blocks") {
+            for b in t.iter().values().filter_map(|v| v.ok()).filter_map(|v| bincode::deserialize::<Block>(&v).ok()) {
+                let _ = self.push_block(&b);
+            }
+            let _ = t.clear();
+        }
+        self.recalculate_target_from_scratch();
+        self.rebuild_spent_cache();
+        let _ = self.db.flush();
+    }
+
+    /// 3c-4d-2 : les microblocs dont le parent L1 est au-dessus de l'ancêtre (une fin de séquence, grâce à la règle 2.C)
+    /// passent dans "stale_l2" : d'abord copiés sur disque, ensuite retirés de "l2_blocks" (un arrêt brutal n'en perd aucun)
+    fn stash_l2_above(&self, ancestor: u64) -> Result<Vec<crate::block::MicroBlock>, String> {
+        let l2 = self.db.open_tree("l2_blocks").map_err(|e| e.to_string())?;
+        let stale = self.db.open_tree("stale_l2").map_err(|e| e.to_string())?;
+        let mut moved = Vec::new();
+        for item in l2.iter().rev() {
+            let (k, v) = item.map_err(|e| e.to_string())?;
+            let Ok(mb) = bincode::deserialize::<crate::block::MicroBlock>(&v) else { break };
+            if self.header_entry(&mb.l1_parent_hash).map_or(false, |e| e.header.index <= ancestor) { break; }
+            stale.insert(&k, v).map_err(|e| e.to_string())?;
+            moved.push(mb);
+        }
+        self.db.flush().map_err(|e| e.to_string())?;
+        for mb in &moved { l2.remove(mb.micro_index.to_be_bytes()).map_err(|e| e.to_string())?; }
+        self.db.flush().map_err(|e| e.to_string())?;
+        moved.reverse();
+        Ok(moved)
+    }
+
+    /// 3c-4d-2 : remet les microblocs mis de côté dans "l2_blocks", puis oublie la sauvegarde
+    fn restore_stale_l2(&self) {
+        if let (Ok(l2), Ok(stale)) = (self.db.open_tree("l2_blocks"), self.db.open_tree("stale_l2")) {
+            for (k, v) in stale.iter().filter_map(|r| r.ok()) { let _ = l2.insert(k, v); }
+            let _ = self.db.flush();
+            let _ = stale.clear();
+            let _ = self.db.flush();
+        }
+    }
+
+    /// 3c-4d-2 : la bascule a abouti, les microblocs de l'ancienne branche sont oubliés
+    fn clear_stale_l2(&self) {
+        if let Ok(t) = self.db.open_tree("stale_l2") { let _ = t.clear(); }
+        let _ = self.db.flush();
+    }
+
+    /// BASCULE ATOMIQUE jusqu'au point de bascule : tous les corps présents et conformes, sinon rien ne bouge ;
+    /// notre chaîne au-dessus de l'ancêtre est sauvegardée sur disque, puis chaque bloc passe la validation stricte.
+    /// Un seul refus : l'ancienne chaîne est restaurée à l'identique. Ok : nos blocs remplacés (orphelins, pour la mempool).
+    /// 3c-4d-2 : et les microblocs rattachés à ces blocs (mis de côté avant de recharger les dépenses, rendus en cas d'échec)
+    pub fn switch_to_branch(&mut self, plan: &BranchPlan) -> Result<(Vec<Block>, Vec<crate::block::MicroBlock>), String> {
+        fn load(t: &sled::Tree, h: &str) -> Result<Block, String> {
+            let v = t.get(h.as_bytes()).map_err(|e| e.to_string())?.ok_or("corps manquant")?;
+            bincode::deserialize(&v).map_err(|_| "corps illisible".to_string())
+        }
+        let n = plan.switch.saturating_sub(plan.ancestor) as usize;
+        if n == 0 || n > plan.path.len() { return Err("plan de bascule incohérent".into()); }
+        let bodies = self.db.open_tree("branch_bodies").map_err(|e| e.to_string())?;
+
+        // 1. Tout est là et conforme aux en-têtes vérifiés, sinon on ne touche à rien
+        let mut parent = self.hash_at(plan.ancestor).ok_or("ancêtre hors de notre chaîne")?;
+        for h in &plan.path[..n] {
+            let b = load(&bodies, h)?;
+            self.check_body(&b, &parent)?;
+            parent = b.header.hash;
+        }
+
+        // Mêmes messages que l'ancienne resolve_partial_fork : tous les nœuds affichent la même chose
+        let reorg_depth = self.current_height.saturating_sub(plan.ancestor);
+        if reorg_depth > 10 {
+            println!("🛡️ [MESS] Réorganisation profonde ({}). Poids divisé par 2^{}", reorg_depth, (reorg_depth - 10).min(256));
+        }
+        println!("✅ [FORK] Poids supérieur validé. Lancement de la validation stricte des transactions...");
+
+        // 2. Sauvegarde de notre chaîne au-dessus de l'ancêtre (sur disque : survit à un arrêt brutal), puis retour à l'ancêtre
+        let old_work = self.chain_work();
+        let stale = self.db.open_tree("stale_blocks").map_err(|e| e.to_string())?;
+        stale.clear().map_err(|e| e.to_string())?;
+        let mut orphans = Vec::new();
+        for h in (plan.ancestor + 1)..=self.current_height {
+            if let Some(b) = self.get_block_by_height(h) {
+                stale.insert(h.to_be_bytes(), bincode::serialize(&b).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                orphans.push(b);
+            }
+        }
+        self.db.flush().map_err(|e| e.to_string())?;
+        let orphan_micro = match self.stash_l2_above(plan.ancestor) {
+            Ok(m) => m,
+            Err(e) => { self.restore_stale_l2(); let _ = stale.clear(); return Err(format!("mise de côté des microblocs impossible : {}", e)); }
+        };
+        if !orphan_micro.is_empty() {
+            println!("♻️ [FORK] {} MicroBloc(s) L2 rattaché(s) à notre ancienne branche mis de côté.", orphan_micro.len());
+        }
+        self.truncate_to(plan.ancestor);
+        self.recalculate_target_from_scratch();
+        self.rebuild_spent_cache();
+
+        // 3. Validation stricte, bloc par bloc (la PoW de toute la branche est prouvée par ses en-têtes)
+        let tip = plan.ancestor + plan.path.len() as u64;
+        for (i, h) in plan.path[..n].iter().enumerate() {
+            let r = load(&bodies, h).and_then(|b| self.validate_and_add_external_block(b, tip));
+            if let Err(e) = r {
+                println!("❌ [FORK] Échec validation du bloc {}: {}", plan.ancestor + 1 + i as u64, e);
+                println!("🔄 [FORK] Fraude détectée dans le corps des blocs. Rollback et restauration de l'ancienne chaîne...");
+                self.restore_stale(plan.ancestor);
+                self.clear_branch_bodies();
+                return Err(format!("bloc {} refusé, ancienne chaîne restaurée : {}", h, e));
+            }
+        }
+        if self.chain_work() <= old_work {
+            println!("❌ [FORK] La chaîne n'est pas assez lourde.");
+            println!("🔄 [FORK] Rollback et restauration de l'ancienne chaîne...");
+            self.restore_stale(plan.ancestor);
+            self.clear_branch_bodies();
+            return Err("branche moins lourde une fois appliquée, ancienne chaîne restaurée".into());
+        }
+        self.clear_stale_l2(); // d'abord le L2 : stale_l2 n'existe jamais sans stale_blocks
+        let _ = stale.clear();
+        self.clear_branch_bodies();
+        let _ = self.db.flush();
+        println!("✅ [FORK] Réorganisation réussie ! Nouvelle hauteur: {}", self.current_height);
+        Ok((orphans, orphan_micro))
+    }
+
+    /// Au démarrage : une bascule a-t-elle été coupée par un arrêt brutal ? Si notre chaîne ne pèse pas plus que
+    /// l'ancienne sauvegardée, on la remet (la synchro reprendra) ; sinon la bascule avait abouti : on oublie la sauvegarde.
+    fn recover_interrupted_switch(&mut self) {
+        self.clear_branch_bodies(); // corps d'une synchro d'avant le redémarrage : inutiles
+        let Ok(t) = self.db.open_tree("stale_blocks") else { return };
+        // Sans sauvegarde L1, une sauvegarde L2 restante vient d'une bascule ABOUTIE (stale_l2 est vidé en premier) : oubliée
+        let (Ok(Some((k, _))), Ok(Some((_, v)))) = (t.first(), t.last()) else { self.clear_stale_l2(); return };
+        let ancestor = u64::from_be_bytes(<[u8; 8]>::try_from(k.as_ref()).unwrap_or([0; 8])).saturating_sub(1);
+        let stale_work = bincode::deserialize::<Block>(&v).ok()
+            .and_then(|b| self.header_entry(&b.header.hash)).map(|e| e.work()).unwrap_or_default();
+        if self.chain_work() > stale_work {
+            self.clear_stale_l2();
+            let _ = t.clear();
+            let _ = self.db.flush();
+            return;
+        }
+        println!("♻️ [SYNC] Bascule interrompue : restauration de notre ancienne chaîne.");
+        self.restore_stale(ancestor);
+    }
+	
+    // 3c-3 : ÉLAGAGE des données L2. Le bloc qui passe sous L2_DATA_RETENTION_BLOCKS perd les étapes de ses ancrages :
+    // sa fenêtre de contestation est close depuis longtemps. Les étapes sont hors du hash : tx_root et hash du bloc ne bougent pas.
+    fn prune_l2_data(&self, tip: u64) {
+        let Some(h) = tip.checked_sub(L2_DATA_RETENTION_BLOCKS) else { return };
+        let Some(mut old) = self.get_block_by_height(h) else { return };
+        if old.transactions.iter().all(|tx| tx.l2_data_len() == 0) { return; }
+        for tx in &mut old.transactions {
+            if let TransactionType::L2Anchor { steps, .. } = &mut tx.tx_type { *steps = Vec::new(); }
+        }
+        if let Ok(v) = bincode::serialize(&old) { let _ = self.db.insert(h.to_be_bytes(), v); }
+    }
+
     // ==========================================
     // Sauvegarde L2 propulsée par Sled
     // ==========================================
@@ -516,17 +1310,10 @@ impl Blockchain {
     }
     
     pub fn get_epoch_seed(&self, height: u64) -> String {
-		if height <= EPOCH_BLOCKS {
-			return self.get_block_by_height(0).unwrap().header.hash.clone(); 
-		}
-		let epoch = (height - 1) / EPOCH_BLOCKS;
-		let target_block = (epoch * EPOCH_BLOCKS).saturating_sub(11);
-		
-		if target_block <= self.current_height {
-			self.get_block_by_height(target_block).unwrap().header.hash.clone()
-		} else {
-			self.get_block_by_height(0).unwrap().header.hash.clone()
-		}
+		// 3c-4b-3a : une seule définition de la graine (seed_height), synchro des en-têtes comprise
+		let target_block = seed_height(height);
+		let h = if target_block <= self.current_height { target_block } else { 0 };
+		self.get_block_by_height(h).unwrap().header.hash.clone()
 	}
 	
     pub fn get_next_base_reward(prev_base_reward: u64) -> u64 {
@@ -592,7 +1379,7 @@ impl Blockchain {
                             }
                         }
                         
-                        if tx.tx_type == TransactionType::Coinbase || matches!(tx.tx_type, TransactionType::HTLCLottery { .. }) {
+                        if tx.tx_type == TransactionType::Coinbase || matches!(tx.tx_type, TransactionType::HTLCLottery { .. } | TransactionType::L2Challenge { .. }) {
                             for out in &tx.outputs {
                                 if out.stealth_address == "LOTTERY_RESERVE" {
                                     pot += out.aes_vault.parse::<u64>().unwrap_or(0);
@@ -677,11 +1464,13 @@ impl Blockchain {
         
         // On garde 1 Mo de marge pour la Coinbase et les en-têtes
         let mut current_block_size = 1024 * 1024; 
+        let mut current_l2_data = 0usize; // données L2 (étapes des ancrages) : budget à part 
 		
         let immature_utxos = self.immature_utxos(current_height);
 		
 		let mut block_htlc_settled = HashSet::new();
 		let mut block_anchored = HashSet::new();
+		let mut block_challenged = HashSet::new();
 
         for tx in &transactions {
 			// On ignore les parts ici, on les traitera proprement après
@@ -767,13 +1556,25 @@ impl Blockchain {
 				}
 				
 				// Unstake - Même règle que le validateur (fonction unique)
-				if let Err(e) = self.check_unstake_tx(tx) {
+				if let Err(e) = self.check_unstake_tx(tx, current_height, &mut block_anchored) {
 					println!("⛔ Rejet {}", e);
 					continue;
 				}
 
 				// Ancrage L2 - Même règle que le validateur (fonction unique)
 				if let Err(e) = self.check_anchor_tx(tx, &mut block_anchored) {
+					println!("⛔ Rejet {}", e);
+					continue;
+				}
+
+				// Contestation L2 - Même règle que le validateur (fonction unique)
+				if let Err(e) = self.check_challenge_tx(tx, current_height, &mut block_challenged) {
+					println!("⛔ Rejet {}", e);
+					continue;
+				}
+
+				// Sortie de secours L2 (4a-2) - Même règle que le validateur (fonction unique)
+				if let Err(e) = self.check_exit_tx(tx, current_height) {
 					println!("⛔ Rejet {}", e);
 					continue;
 				}
@@ -788,6 +1589,12 @@ impl Blockchain {
 					if tx.outputs.is_empty() {
 						println!("⛔ Rejet : Un L2BridgeLock doit contenir un output de verrouillage !");
 						continue; 
+					}
+
+					// 4a-1 : même règle que validate (fonction unique) : pas de dépôt vers un L2 gelé
+					if let Err(e) = self.check_deposit_tx(tx, current_height) {
+						println!("⛔ Rejet {}", e);
+						continue;
 					}
 
 					let official_bridge_address = format!("BRIDGE_L2_{}", l2_target_name.to_uppercase());
@@ -844,14 +1651,20 @@ impl Blockchain {
                 }
 
                 if !double_spend && tx_inputs_valid {
-                    // LE BOUCLIER DE TAILLE DU MINEUR
-                    let tx_size = bincode::serialized_size(tx).unwrap_or(0) as usize;
+                    // LE BOUCLIER DE TAILLE DU MINEUR : 32 Mo de L1, et à côté 32 Mo de données L2 (étapes des ancrages)
+                    let l2_data = tx.l2_data_len();
+                    let tx_size = (bincode::serialized_size(tx).unwrap_or(0) as usize).saturating_sub(l2_data);
+                    if current_l2_data + l2_data > MAX_BLOCK_L2_DATA_BYTES {
+                        println!("⚠️ [MEMPOOL] Budget de données L2 du bloc atteint : cet ancrage attendra le prochain bloc.");
+                        continue;
+                    }
                     if current_block_size + tx_size > MAX_BLOCK_SIZE_BYTES {
                         println!("⚠️ [MEMPOOL] Bloc plein ! (Limite de 32 Mo atteinte). Les transactions restantes attendront le prochain bloc.");
                         break; // On arrête de remplir le bloc !
                     }
 
                     current_block_size += tx_size; // On met à jour le poids
+                    current_l2_data += l2_data;
 					//println!("⚠️ [POIDS] Le poids du bloc est de {} Ko.", current_block_size/1_024);
                     l1_total_fees += tx.fee; 
                     valid_transactions.push(tx.clone()); 
@@ -938,11 +1751,9 @@ impl Blockchain {
 
             for tx in &transactions {
                 if let TransactionType::MiningShare { miner_address: share_miner, nonce, hash, timestamp, .. } = &tx.tx_type {
-                    let parts: Vec<&str> = tx.public_key.split('|').collect();
-                    let l2_root = parts.get(0).cloned().unwrap_or("");
-                    let tx_root = parts.get(1).cloned().unwrap_or("");
-                    
-                    let header_data = format!("{}{}{}{}{}{}{}", share_miner, share_height, timestamp, share_prev_hash, nonce, l2_root, tx_root);
+                    // 3c-4b-0 : même définition que l'en-tête, cible du bloc précédent comprise (scellée et vérifiée)
+                    let header_data = BlockHeader::share_pow_data(share_miner, share_height, *timestamp, &share_prev_hash, *nonce,
+                        &previous_block.header.target_hex, &tx.public_key);
                     
                     if let Ok(hash_bytes) = vm.calculate_hash(header_data.as_bytes()) {
 						if hex::encode(&hash_bytes) == *hash {
@@ -1133,9 +1944,10 @@ impl Blockchain {
             previous_hash: previous_block.header.hash.clone(),
             hash: String::new(),
             nonce: 0,
-            target_hex: format!("{:0>64}", self.target.to_str_radix(16)),
-            l2_root, 
+            target_hex: crate::block::target_hex(&self.target), // 3c-4b-0 : scellée par la PoW, vérifiée par le consensus
+            l2_root,
             tx_root: String::new(), 
+            miner_address: miner_address.to_string(), // 3c-4a : scellée par la PoW, payée par la coinbase
         };
 
         let mut block = Block { header: new_header, transactions: valid_transactions };
@@ -1145,219 +1957,19 @@ impl Blockchain {
         (block, self.target.clone(), l2_keys) 
     }
     
-    pub fn resolve_fork(&mut self, new_chain: Vec<Block>) -> bool {
-        self.resolve_partial_fork(new_chain)
-    }
     
-    pub fn resolve_partial_fork(&mut self, new_blocks: Vec<Block>) -> bool {
-        if new_blocks.is_empty() {
-            println!("⚠️ [FORK] Lot de blocs vide reçu, ignoré.");
-            return false;
-        }
-
-        let start_index = new_blocks[0].header.index;
-
-        // 1. VÉRIFICATIONS STRUCTURELLES GLOBALES DE LA BRANCHE (Continuité)
-        for i in 1..new_blocks.len() {
-            if new_blocks[i].header.index != new_blocks[i-1].header.index + 1 {
-                println!("❌ [FORK] Index non séquentiels ({})", new_blocks[i].header.index);
-                return false;
-            }
-            if new_blocks[i].header.previous_hash != new_blocks[i-1].header.hash {
-                println!("❌ [FORK] Rupture de la chaîne dans la branche reçue.");
-                return false;
-            }
-            if new_blocks[i].header.timestamp <= new_blocks[i-1].header.timestamp {
-                println!("❌ [FORK] Le temps stagne ou recule dans la branche.");
-                return false;
-            }
-        }
-
-        // 2. TROUVER L'ANCÊTRE
-        if start_index > self.current_height + 1 {
-            println!("❌ [FORK] Index trop grand ({} > {})", start_index, self.current_height + 1);
-            return false;
-        }
-
-        let mut ancestor_index = start_index.saturating_sub(1);
-        let mut found_ancestor = false;
-
-        if start_index == 0 {
-            found_ancestor = true;
-        } else {
-            while ancestor_index > 0 && ancestor_index <= self.current_height {
-                if let Some(b) = self.get_block_by_height(ancestor_index) {
-                    if b.header.hash == new_blocks[0].header.previous_hash {
-                        found_ancestor = true;
-                        break;
-                    }
-                }
-                ancestor_index = ancestor_index.saturating_sub(1);
-            }
-            if !found_ancestor {
-                if let Some(genesis_block) = self.get_block_by_height(0) {
-					if genesis_block.header.hash == new_blocks[0].header.previous_hash { found_ancestor = true; }
-				}
-            }
-        }
-
-        if !found_ancestor && start_index != 0 {
-            println!("❌ [FORK] Impossible de trouver un ancêtre commun.");
-            return false;
-        }
-
-        // Création de la chaîne théorique
-        let mut theoretical_chain = Vec::new();
-        for i in 0..=ancestor_index {
-            if let Some(b) = self.get_block_by_height(i) {
-                theoretical_chain.push(b);
-            }
-        }
-        let mut last_verified_timestamp = theoretical_chain.last().map(|b| b.header.timestamp).unwrap_or(0);
-        theoretical_chain.extend(new_blocks.clone());
-
-        // 3. VÉRIFICATION SÉCURISÉE DES HEADERS (RandomX, TX Root, Temps)
-        let get_theoretical_seed = |height: u64, t_chain: &[Block]| -> String {
-            if height <= EPOCH_BLOCKS { return t_chain[0].header.hash.clone(); }
-            let epoch = (height - 1) / EPOCH_BLOCKS;
-            let target_block = (epoch * EPOCH_BLOCKS).saturating_sub(11);
-            if (target_block as usize) < t_chain.len() { t_chain[target_block as usize].header.hash.clone() } 
-            else { t_chain[0].header.hash.clone() }
-        };
-        
-        let current_time = chrono::Utc::now().timestamp();
-        let max_future_tolerance = 7200; 
-        let flags = RandomXFlag::get_recommended_flags();
-        let mut current_seed = get_theoretical_seed(new_blocks[0].header.index, &theoretical_chain);
-        let mut cache = RandomXCache::new(flags, current_seed.as_bytes()).unwrap();
-        let mut vm = RandomXVM::new(flags, Some(cache.clone()), None).unwrap(); 
-        
-        for block in &new_blocks {
-            if block.header.timestamp > current_time + max_future_tolerance {
-                println!("❌ [FORK] Bloc {} trop loin dans le futur !", block.header.index);
-                return false;
-            }
-            if block.header.timestamp <= last_verified_timestamp {
-                println!("❌ [FORK] Temps recule au bloc {}.", block.header.index);
-                return false;
-            }
-            last_verified_timestamp = block.header.timestamp;
-            if block.header.tx_root != block.calculate_tx_root() { 
-                println!("❌ [FORK] Racine de Merkle invalide au bloc {}.", block.header.index);
-                return false; 
-            }
-
-            let needed_seed = get_theoretical_seed(block.header.index, &theoretical_chain);
-            if needed_seed != current_seed {
-                current_seed = needed_seed;
-                cache = RandomXCache::new(flags, current_seed.as_bytes()).unwrap();
-                vm = RandomXVM::new(flags, Some(cache.clone()), None).unwrap();
-            }
-
-            // On extrait l'adresse du mineur depuis la transaction Coinbase
-            let miner_address = block.transactions.get(0)
-                .and_then(|tx| tx.outputs.get(0))
-                .map(|out| out.stealth_address.replace("COINBASE_", ""))
-                .unwrap_or_default();
-			
-            let header_data = format!("{}{}{}{}{}{}{}", 
-                miner_address,
-				block.header.index, 
-				block.header.timestamp, 
-				block.header.previous_hash, 
-				block.header.nonce, 
-				block.header.l2_root, 
-				block.header.tx_root 
-			);
-            let hash_bytes = vm.calculate_hash(header_data.as_bytes()).unwrap();
-            if hex::encode(&hash_bytes) != block.header.hash { 
-                println!("❌ [FORK] Hash RandomX falsifié au bloc {}.", block.header.index);
-                return false; 
-            }
-        }
-
-        // 4. COMPARAISON DU TRAVAIL ET VALIDATION DU TARGET
-        let mut old_chain = Vec::new();
-        for i in 0..=self.current_height {
-            if let Some(b) = self.get_block_by_height(i) {
-                old_chain.push(b);
-            }
-        }
-
-        let (my_work, _) = Blockchain::calculate_total_work(&old_chain);
-        let (mut new_work, is_pow_valid) = Blockchain::calculate_total_work(&theoretical_chain);
-
-        if !is_pow_valid {
-            println!("❌ [FORK] Difficulté non respectée (Hash > Target) dans la branche.");
-            return false;
-        }
-
-        let reorg_depth = self.current_height.saturating_sub(ancestor_index);
-        if reorg_depth > 10 {
-            let penalty_shift = std::cmp::min((reorg_depth - 10) as u32, 256); 
-            println!("🛡️ [MESS] Réorganisation profonde ({}). Poids divisé par 2^{}", reorg_depth, penalty_shift);
-            new_work = new_work >> penalty_shift;
-        }
-
-        if new_work <= my_work && self.current_height > 0 {
-            println!("❌ [FORK] La chaîne n'est pas assez lourde.");
-            return false;
-        }
-
-        println!("✅ [FORK] Poids supérieur validé. Lancement de la validation stricte des transactions...");
-
-        // 5. BACKUP POUR ROLLBACK SÉCURISÉ
-        let mut backup_blocks = Vec::new();
-        for i in (ancestor_index + 1)..=self.current_height {
-            if let Some(b) = self.get_block_by_height(i) {
-                backup_blocks.push(b);
-            }
-            let _ = self.db.remove(&i.to_be_bytes());
-        }
-        
-        self.current_height = ancestor_index;
-        self.recalculate_target_from_scratch();
-        self.rebuild_spent_cache();
-
-        // 6. VALIDATION STRICTE via validate_and_add_external_block
-        let mut success = true;
-        for block in &new_blocks {
-            if let Err(e) = self.validate_and_add_external_block(block.clone()) {
-                println!("❌ [FORK] Échec validation du bloc {}: {}", block.header.index, e);
-                success = false;
-                break;
-            }
-        }
-
-        // 7. VERDICT
-        if success {
-            println!("✅ [FORK] Réorganisation réussie ! Nouvelle hauteur: {}", self.current_height);
-            return true;
-        } else {
-            println!("🔄 [FORK] Fraude détectée dans le corps des blocs. Rollback et restauration de l'ancienne chaîne...");
-            
-            // Destruction des blocs corrompus
-            for i in (ancestor_index + 1)..=self.current_height {
-                let _ = self.db.remove(&i.to_be_bytes());
-            }
-            self.current_height = ancestor_index;
-            
-            // Restauration en force
-            for b in backup_blocks {
-                let _ = self.push_block(&b); 
-            }
-            self.recalculate_target_from_scratch();
-            self.rebuild_spent_cache();
-            return false;
-        }
-    }
-    
-	pub fn validate_and_add_external_block(&mut self, block: Block) -> Result<(), String> {
-        // LE COUPERET DU POIDS : Rejet immédiat si c'est trop lourd !
-        let block_size = bincode::serialized_size(&block).unwrap_or(0) as usize;
+	// `branch_tip` : hauteur de la tête de la branche dont la PoW est DÉJÀ vérifiée (un bloc isolé : sa propre hauteur).
+	// Seul un ancrage enterré sous L2_DATA_RETENTION_BLOCKS blocs de cette branche peut arriver sans ses étapes.
+	pub fn validate_and_add_external_block(&mut self, block: Block, branch_tip: u64) -> Result<(), String> {
+        // LE COUPERET DU POIDS : 32 Mo de L1, et à côté 32 Mo de données L2 (étapes des ancrages, hors hash)
+        let l2_data: usize = block.transactions.iter().map(|tx| tx.l2_data_len()).sum();
+        let block_size = (bincode::serialized_size(&block).unwrap_or(0) as usize).saturating_sub(l2_data);
 		println!("🏋️ [POIDS] Le poids du bloc dans validate est de {} Ko.", block_size/ 1_024);
         if block_size > MAX_BLOCK_SIZE_BYTES {
             return Err(format!("❌ FRAUDE : Le bloc dépasse la limite de consensus stricte ({} Mo > 32 Mo) !", block_size / 1_024 / 1_024));
+        }
+        if l2_data > MAX_BLOCK_L2_DATA_BYTES {
+            return Err(format!("❌ FRAUDE : {} Mo de données L2 dans le bloc ({} Mo max) !", l2_data / 1_024 / 1_024, MAX_BLOCK_L2_DATA_BYTES / 1_024 / 1_024));
         }
 
 		let last_block = self.get_last_block();
@@ -1384,28 +1996,27 @@ impl Blockchain {
 			return Err("❌ FRAUDE : La racine de Merkle (tx_root) est invalide ou falsifiée !".to_string());
 		}
 
-		let flags = randomx_rs::RandomXFlag::get_recommended_flags();
-		let seed = self.get_epoch_seed(block.header.index);
-		let cache = randomx_rs::RandomXCache::new(flags, seed.as_bytes()).map_err(|_| "Erreur Cache")?;
-		let vm = randomx_rs::RandomXVM::new(flags, Some(cache.clone()), None).map_err(|_| "Erreur VM")?;
-
-		// Extraction de l'adresse du mineur depuis la première TX (Coinbase)
-        let miner_address = block.transactions.get(0)
-            .and_then(|tx| tx.outputs.get(0))
-            .map(|out| out.stealth_address.replace("COINBASE_", ""))
-            .unwrap_or_default();
-
-		let header_data = format!("{}{}{}{}{}{}{}", 
-			miner_address,
-			block.header.index, 
-			block.header.timestamp, 
-			block.header.previous_hash, 
-			block.header.nonce,
-			block.header.l2_root,
-			block.header.tx_root 
-		);
-		
-		let hash_bytes = vm.calculate_hash(header_data.as_bytes()).map_err(|_| "Erreur calcul")?;
+		// 3c-4a : la coinbase paie le mineur de l'en-tête, et la PoW se vérifie sur l'en-tête SEUL
+		if !block.coinbase_matches_header() {
+			return Err("❌ FRAUDE : la coinbase (1ʳᵉ TX) doit payer l'adresse du mineur scellée dans l'en-tête.".into());
+		}
+		// 3c-4b-0 : la cible écrite dans l'en-tête est EXACTEMENT celle du consensus (les parts du bloc suivant s'y fient)
+		if block.header.target_hex != crate::block::target_hex(&self.target) {
+			return Err("❌ FRAUDE : target_hex de l'en-tête ≠ cible du consensus.".into());
+		}
+		// 3c-4c : un en-tête DÉJÀ dans l'index a déjà prouvé son travail (l'index ne reçoit que des en-têtes vérifiés :
+		// push_block d'un bloc validé, store_branch d'en-têtes passés par verify_header). On relit son hash au lieu de
+		// refaire RandomX (≈ 1 s et un cache de 256 Mo par bloc). Cible et difficulté restent contrôlées ci-dessous.
+		let indexed = self.header_entry(&block.header.hash).map_or(false, |e| e.header.pow_data() == block.header.pow_data());
+		let hash_bytes = if indexed {
+			hex::decode(&block.header.hash).map_err(|_| "Hash illisible.")?
+		} else {
+			let flags = randomx_rs::RandomXFlag::get_recommended_flags();
+			let seed = self.get_epoch_seed(block.header.index);
+			let cache = randomx_rs::RandomXCache::new(flags, seed.as_bytes()).map_err(|_| "Erreur Cache")?;
+			let vm = randomx_rs::RandomXVM::new(flags, Some(cache.clone()), None).map_err(|_| "Erreur VM")?;
+			vm.calculate_hash(block.header.pow_data().as_bytes()).map_err(|_| "Erreur calcul")?
+		};
 		
 		if block.header.hash != hex::encode(&hash_bytes) { 
 			return Err("Hash frauduleux.".to_string()); 
@@ -1451,15 +2062,12 @@ impl Blockchain {
 		let share_prev_hash = last_block.header.previous_hash.clone();
         let share_seed = self.get_epoch_seed(share_height);
         
-        let share_vm = if seed == share_seed {
-            randomx_rs::RandomXVM::new(flags, Some(cache.clone()), None).map_err(|_| "Erreur VM Part")?
-        } else {
-            let new_share_cache = randomx_rs::RandomXCache::new(flags, share_seed.as_bytes()).map_err(|_| "Erreur Cache Part")?;
-            randomx_rs::RandomXVM::new(flags, Some(new_share_cache), None).map_err(|_| "Erreur VM Part")?
-        };
+        // 3c-4c : la VM des parts n'est construite qu'à la PREMIÈRE part du bloc (un bloc sans part ne paie aucun cache RandomX)
+        let mut share_vm: Option<randomx_rs::RandomXVM> = None;
 		
 		let mut block_htlc_settled = HashSet::new();
 		let mut block_anchored = HashSet::new();
+		let mut block_challenged = HashSet::new();
 
         for tx in &block.transactions {
 			if tx.tx_type == TransactionType::Coinbase {
@@ -1545,14 +2153,16 @@ impl Blockchain {
 					return Err("❌ FRAUDE : Part de minage dupliquée dans le bloc.".into()); 
 				}
 
-				let parts: Vec<&str> = tx.public_key.split('|').collect();
-				let l2_root = parts.get(0).cloned().unwrap_or("");
-				let tx_root = parts.get(1).cloned().unwrap_or("");
+				// L'adresse du mineur verrouille l'intégrité de la part (3c-4b-0 : même définition que l'en-tête)
+				let header_data = BlockHeader::share_pow_data(share_miner, share_height, *timestamp, &share_prev_hash, *nonce,
+					&last_block.header.target_hex, &tx.public_key);
 				
-				// L'adresse du mineur verrouille l'intégrité de la part
-				let header_data = format!("{}{}{}{}{}{}{}", share_miner, share_height, timestamp, share_prev_hash, nonce, l2_root, tx_root);
-				
-				let hash_bytes = share_vm.calculate_hash(header_data.as_bytes()).map_err(|_| "Erreur VM P2Pool")?;
+				if share_vm.is_none() {
+					let flags = randomx_rs::RandomXFlag::get_recommended_flags();
+					let share_cache = randomx_rs::RandomXCache::new(flags, share_seed.as_bytes()).map_err(|_| "Erreur Cache Part")?;
+					share_vm = Some(randomx_rs::RandomXVM::new(flags, Some(share_cache), None).map_err(|_| "Erreur VM Part")?);
+				}
+				let hash_bytes = share_vm.as_ref().ok_or("Erreur VM Part")?.calculate_hash(header_data.as_bytes()).map_err(|_| "Erreur VM P2Pool")?;
 				
 				if hex::encode(&hash_bytes) != *hash { 
 					return Err("❌ MiningShare: Hash falsifié, identité volée ou corrompu !".into()); 
@@ -1611,12 +2221,15 @@ impl Blockchain {
 			}
 			
 			// Même règle que prepare_block_template (fonction unique)
-			self.check_unstake_tx(&tx)?;
+			self.check_unstake_tx(&tx, current_height, &mut block_anchored)?;
 			
 			if let TransactionType::L2BridgeLock { l2_target_name, .. } = &tx.tx_type {
 				if tx.outputs.is_empty() {
 					return Err("⛔ Rejet : Un L2BridgeLock doit contenir un output de verrouillage !".into());
 				}
+
+				// 4a-1 : même règle que prepare_block_template (fonction unique) : pas de dépôt vers un L2 gelé
+				self.check_deposit_tx(&tx, current_height)?;
 
 				let official_bridge_address = format!("BRIDGE_L2_{}", l2_target_name.to_uppercase());
 				if tx.outputs[0].stealth_address != official_bridge_address {
@@ -1636,8 +2249,20 @@ impl Blockchain {
 			}
 			
             if let TransactionType::L2Anchor { l2_name, l2_height, state_root, l2_total, .. } = &tx.tx_type {
-                self.check_anchor_tx(tx, &mut block_anchored)?;
+                let buried = current_height + L2_DATA_RETENTION_BLOCKS <= branch_tip;
+                self.check_anchor(tx, &mut block_anchored, !(buried && tx.l2_data_len() == 0))?;
                 println!("🔗 [INTEROPÉRABILITÉ] État '{}' #{} ancré par le Séquenceur VRF légitime ! (Root: {}, 1:1 = {} Flames)", l2_name, l2_height, state_root, l2_total);
+            }
+
+            if let TransactionType::L2Challenge { l2_name, l2_height, .. } = &tx.tx_type {
+                self.check_challenge_tx(tx, current_height, &mut block_challenged)?;
+                println!("⚖️ [CONTESTATION] Ancrage '{}' #{} condamné : fraude prouvée.", l2_name, l2_height);
+            }
+
+            // 4a-2 : même règle que prepare_block_template (fonction unique)
+            if let TransactionType::L2Exit { l2_name, .. } = &tx.tx_type {
+                self.check_exit_tx(tx, current_height)?;
+                println!("🚪 [SORTIE DE SECOURS] '{}' gelé : {} Flames rendus sur le L1.", l2_name, tx.outputs.first().map_or(0, |o| o.amount));
             }
 
 			total_block_fees += tx.fee;
@@ -1655,12 +2280,8 @@ impl Blockchain {
 
         for ki in block_key_images { self.spent_key_images.insert(ki); }
         
-        let mut final_block = block;
-        if final_block.header.target_hex.is_empty() {
-            final_block.header.target_hex = format!("{:0>64}", self.target.to_str_radix(16));
-        }
-        
-        let _ = self.push_block(&final_block);
+        // 3c-4b-0 : target_hex est vérifié plus haut, plus rien à compléter
+        let _ = self.push_block(&block);
         self.update_target();
 
         println!("✅ Bloc {} validé. Masse monétaire intègre.", current_height);
@@ -1675,8 +2296,12 @@ impl Blockchain {
         let key = micro_block.micro_index.to_be_bytes();
         
         // 0. ANTI-DOUBLON SILENCIEUX (Si on l'a déjà, on l'ignore)
-        if l2_tree.contains_key(&key).unwrap_or(false) {
-            return Ok(()); 
+        //    3c-4d-1 : seulement s'il est IDENTIQUE. Un autre microbloc au même index est un conflit, jamais un succès.
+        if let Ok(Some(existing)) = l2_tree.get(&key) {
+            if bincode::serialize(&micro_block).map_or(false, |v| v == existing.to_vec()) {
+                return Ok(());
+            }
+            return Err(format!("❌ FRAUDE L2 : Conflit à l'index {} (un autre MicroBloc y est déjà gravé) !", micro_block.micro_index));
         }
 
         // 1. LE COUPERET DU POIDS L2 : 2 Mo Maximum !
@@ -1704,6 +2329,14 @@ impl Blockchain {
                         return Err("❌ FRAUDE L2 : Le premier MicroBloc d'un nouveau Séquenceur doit utiliser le key_index 0 !".into());
                     }
                 }
+
+                // Règle 2.C (3c-4d-1) : le parent L1 ne recule jamais (hauteur ≥ celle du parent du microbloc précédent)
+                let parent_height = |h: &str| self.header_entry(h).map(|e| e.header.index);
+                if let (Some(new_h), Some(last_h)) = (parent_height(&micro_block.l1_parent_hash), parent_height(&last_mb.l1_parent_hash)) {
+                    if new_h < last_h {
+                        return Err(format!("❌ FRAUDE L2 : Parent L1 qui recule (hauteur {} < {}) !", new_h, last_h));
+                    }
+                }
             }
         } else {
             // Tout premier MicroBloc absolu du réseau
@@ -1718,16 +2351,9 @@ impl Blockchain {
         }
 
         // 4. VÉRIFICATION DE L'ANCRAGE AU PARENT L1
-        let mut parent_l1_block = None;
-        for i in (0..=self.current_height).rev().take(10) {
-            if let Some(b) = self.get_block_by_height(i) {
-                if b.header.hash == micro_block.l1_parent_hash {
-                    parent_l1_block = Some(b);
-                    break;
-                }
-            }
-        }
-        let parent_block = parent_l1_block.ok_or("❌ L2 : Parent L1 introuvable ou trop vieux.")?;
+        //    3c-4d-1 : sur NOTRE chaîne principale, à N'IMPORTE QUELLE profondeur (un nœud absent 6 mois rattrape tout le L2).
+        //    La fraîcheur (10 derniers blocs) n'est plus du consensus : c'est la politique de relais du gossip.
+        let parent_block = self.on_active_chain(&micro_block.l1_parent_hash).ok_or("❌ L2 : Parent L1 introuvable sur notre chaîne principale.")?;
         
         let mut calculated_root = micro_block.merkle_proof[0].clone();
         for i in 1..128 {
@@ -1792,6 +2418,10 @@ impl Blockchain {
             if !tx.is_valid() {
                 return Err("❌ FRAUDE L2 : Transaction interne invalide (Maths ou Signature).".into());
             }
+            // Une contestation saisit une caution : elle ne se juge que sur le L1 (check_challenge_tx), jamais ici
+            if matches!(tx.tx_type, TransactionType::L2Challenge { .. }) {
+                return Err("❌ FRAUDE L2 : une contestation n'a rien à faire dans un MicroBloc.".into());
+            }
 			
 			// MARQUER L'UTXO COMME DÉPENSÉ
             for input in &tx.inputs {
@@ -1833,10 +2463,7 @@ impl Blockchain {
 
         // 8. MICRO-COINBASE : structure EXACTE, payée au mineur du bloc L1 parent (Pas de planche à billets !)
         //    L'adresse du mineur est scellée dans le PoW du parent : impossible à usurper.
-        let miner_address = parent_block.transactions.get(0)
-            .and_then(|tx| tx.outputs.get(0))
-            .map(|out| out.stealth_address.replace("COINBASE_", ""))
-            .unwrap_or_default();
+        let miner_address = parent_block.header.miner_address.clone();
         let lottery_tax = expected_fees / 100;
         let mut expected_outputs = vec![(format!("L2_WATT_PUB_{}", miner_address), expected_fees - lottery_tax)];
         if lottery_tax > 0 {
@@ -1872,106 +2499,39 @@ impl Blockchain {
     }
     
     pub fn update_target(&mut self) {
-        let current_len = self.current_height + 1; 
-        if current_len < 2 { return; }
-
-        let window_size = FENETRE_DIFFICULTY;
-        
-        let start_idx = if current_len > window_size as u64 { 
-            current_len - window_size as u64 
-        } else { 
-            0 
-        };
-        
-        let mut total_time = 0;
-        let mut num_blocks = 0;
-        
-        for i in (start_idx + 1)..current_len {
-            let prev = self.get_block_by_height(i - 1).unwrap();
-            let curr = self.get_block_by_height(i).unwrap();
-            let mut time_taken = curr.header.timestamp - prev.header.timestamp;
-            
-            if time_taken > (EXPECTED_BLOCK_TIME * 3) as i64 { time_taken = (EXPECTED_BLOCK_TIME * 3) as i64; }
-            if time_taken <= 0 { time_taken = 1; } 
-            
-            total_time += time_taken as u64;
-            num_blocks += 1;
-        }
-        
-        if num_blocks == 0 { return; }
-        let avg_time = total_time / num_blocks;
-
-        let max_target = num_bigint::BigUint::from_bytes_be(&[0xFF; 32]);
-        let dampening = 3; 
-        let damped_time = (avg_time + (EXPECTED_BLOCK_TIME * (dampening - 1))) / dampening;
-        
-        self.target = &self.target * damped_time / EXPECTED_BLOCK_TIME;
-        if self.target > max_target { self.target = max_target; }
+        // Cible du PROCHAIN bloc i = current_height + 1 (3c-4b-1 : une seule définition, next_target)
+        let i = self.current_height + 1;
+        if i < 2 { return; }
+        let start = i.saturating_sub(FENETRE_DIFFICULTY as u64);
+        let window: Vec<i64> = (start..i).map(|h| self.get_block_by_height(h).unwrap().header.timestamp).collect();
+        self.target = next_target(&self.target, &window);
     }
     
     pub fn recalculate_target_from_scratch(&mut self) {
-        let max_target = num_bigint::BigUint::from_bytes_be(&[0xFF; 32]);
-        let mut current_target = &max_target >> INITIAL_DIFFICULTY_SHIFT; 
-        // MÊME fenêtre que update_target : un nœud redémarré calcule EXACTEMENT la cible d'un nœud resté allumé
-        let window_size = FENETRE_DIFFICULTY as u64;
-        
-        for i in 2..=(self.current_height + 1) { 
-            let start_idx = if i > window_size { i - window_size } else { 0 };
-            let mut total_time = 0;
-            let mut num_blocks = 0;
-            
-            for j in (start_idx + 1)..i {
-                let prev = self.get_block_by_height(j - 1).unwrap();
-                let curr = self.get_block_by_height(j).unwrap();
-                let mut time_taken = curr.header.timestamp - prev.header.timestamp;
-                if time_taken > (EXPECTED_BLOCK_TIME * 3) as i64 { time_taken = (EXPECTED_BLOCK_TIME * 3) as i64; }
-                if time_taken <= 0 { time_taken = 1; } 
-                total_time += time_taken as u64;
-                num_blocks += 1;
-            }
-            
-            if num_blocks > 0 {
-                let avg_time = total_time / num_blocks;
-                let dampening = 3; 
-                let damped_time = (avg_time + (EXPECTED_BLOCK_TIME * (dampening - 1))) / dampening;
-                current_target = &current_target * damped_time / EXPECTED_BLOCK_TIME;
-                if current_target > max_target { current_target = max_target.clone(); }
-            }
+        // MÊME définition que update_target (next_target) : un nœud redémarré calcule EXACTEMENT la cible d'un nœud resté allumé.
+        // 3c-4b-1 : fenêtre GLISSANTE, chaque bloc n'est lu qu'UNE fois (avant : jusqu'à 2 × 720 lectures par hauteur)
+        let mut target = BigUint::from_bytes_be(&[0xFF; 32]) >> INITIAL_DIFFICULTY_SHIFT;
+        let mut window: std::collections::VecDeque<i64> = std::collections::VecDeque::new();
+        for h in 0..=self.current_height {
+            window.push_back(self.get_block_by_height(h).unwrap().header.timestamp);
+            if window.len() > FENETRE_DIFFICULTY { window.pop_front(); }
+            // Cible du bloc i = h + 1 : horodatages des blocs max(0, i − FENETRE)..=h
+            if h + 1 >= 2 { target = next_target(&target, window.make_contiguous()); }
         }
-        self.target = current_target;
+        self.target = target;
     }
     
     pub fn calculate_total_work(chain_to_measure: &[Block]) -> (BigUint, bool) {
         let max_target = num_bigint::BigUint::from_bytes_be(&[0xFF; 32]);
         let mut current_target = &max_target >> INITIAL_DIFFICULTY_SHIFT;
         let mut total_work = num_bigint::BigUint::from(0u32);
-        let window_size = FENETRE_DIFFICULTY;
-        
         let mut is_pow_valid = true;
+        let stamps: Vec<i64> = chain_to_measure.iter().map(|b| b.header.timestamp).collect();
 
         for i in 0..chain_to_measure.len() {
+            // 3c-4b-1 : MÊME définition que update_target (next_target)
             if i >= 2 {
-                let start_idx = if i > window_size { i - window_size } else { 0 };
-                let mut total_time = 0;
-                let mut num_blocks = 0;
-                
-                for j in (start_idx + 1)..i {
-                    let prev = &chain_to_measure[j - 1];
-                    let curr = &chain_to_measure[j];
-                    let mut time_taken = curr.header.timestamp - prev.header.timestamp;
-                    if time_taken > (EXPECTED_BLOCK_TIME * 3) as i64 { time_taken = (EXPECTED_BLOCK_TIME * 3) as i64; }
-                    if time_taken <= 0 { time_taken = 1; } 
-                    total_time += time_taken as u64;
-                    num_blocks += 1;
-                }
-                
-                if num_blocks > 0 {
-                    let avg_time = total_time / num_blocks;
-                    let dampening = 3; 
-                    let damped_time = (avg_time + (EXPECTED_BLOCK_TIME * (dampening - 1))) / dampening;
-                    current_target = &current_target * damped_time / EXPECTED_BLOCK_TIME;
-                    if current_target > max_target { current_target = max_target.clone(); }
-                }
+                current_target = next_target(&current_target, &stamps[i.saturating_sub(FENETRE_DIFFICULTY)..i]);
             }
             
             // VERIFICATION STRICTE DU POW (SAUF POUR LE GENESIS !)
@@ -2025,7 +2585,7 @@ mod l2_tests {
     use super::*;
     use crate::transaction::TransactionInput;
     use crate::l2tree::{L2Tree, TreeRoot};
-    use crate::l2trace::{deposit_id, trace_root, trace_path, TraceBuilder, TraceRoot, EXIT_PREFIX};
+    use crate::l2trace::{deposit_id, trace_root, trace_path, Step, StepKind, TraceBuilder, TraceRoot, EXIT_PREFIX};
     use crate::l2fraud::{judge, FraudProof, StepProof};
 
     fn tx(tx_type: TransactionType, inputs: Vec<TransactionInput>, outputs: Vec<TransactionOutput>) -> Transaction {
@@ -2039,7 +2599,7 @@ mod l2_tests {
 
     fn block(index: u64, transactions: Vec<Transaction>) -> Block {
         Block { header: BlockHeader { index, timestamp: 0, previous_hash: String::new(), hash: format!("h{}", index),
-            nonce: 0, target_hex: String::new(), l2_root: String::new(), tx_root: String::new() }, transactions }
+            nonce: 0, target_hex: String::new(), l2_root: String::new(), tx_root: String::new(), miner_address: String::new() }, transactions }
     }
 
     #[test]
@@ -2070,7 +2630,14 @@ mod l2_tests {
         let unpeg = withdrawals.len() as u16;
         tx(TransactionType::L2Anchor { l2_name: "WNS".into(), l2_height, prev_root: prev_root.into(), state_root: state_root.into(),
             l1_height, l2_total, utxo_root: utxo_root.clone(), trace_root: trace_root.clone(),
-            sequencer_signature: serde_json::to_string(&sig).unwrap(), unpeg }, vec![], withdrawals)
+            sequencer_signature: serde_json::to_string(&sig).unwrap(), unpeg,
+            steps: bincode::serialize(&Vec::<Step>::new()).unwrap() }, vec![], withdrawals) // trace vide publiée
+    }
+
+    /// L'ancrage publie SES étapes (option A)
+    fn publish(mut a: Transaction, steps: &[Step]) -> Transaction {
+        if let TransactionType::L2Anchor { steps: data, .. } = &mut a.tx_type { *data = bincode::serialize(steps).unwrap(); }
+        a
     }
 
     #[test]
@@ -2086,7 +2653,9 @@ mod l2_tests {
         let user_addr = format!("kyberB64.{}", hex::encode(user.root()));
         let lock = tx(TransactionType::L2BridgeLock { l2_target_name: "WNS".into(), l2_receiver_pubkey: user_addr.clone() }, vec![],
             vec![TransactionOutput { stealth_address: "BRIDGE_L2_WNS".into(), kyber_capsule: "depot_1".into(), aes_vault: "5".into(), amount: 5 }]);
-        chain.push_block(&block(1, vec![stake(&r, "caution_1"), lock])).unwrap();
+        let caution = tx(TransactionType::L2Stake { l2_name: "WNS".into(), sequencer_pubkey: r.clone() }, vec![],
+            vec![TransactionOutput { stealth_address: "L2_STAKE_cle".into(), kyber_capsule: "caution_1".into(), aes_vault: "1000".into(), amount: 1_000 }]);
+        chain.push_block(&block(1, vec![caution, lock])).unwrap();
         assert_eq!(chain.bridge_reserve("WNS", 1), 5);
         // Le L1 dicte la sortie du dépôt n°0 : à l'utilisateur, identifiant DEPOSIT_WNS_0, 5 Flames
         let depots = chain.l2_deposits("WNS", 1);
@@ -2098,10 +2667,11 @@ mod l2_tests {
         let mut b = TraceBuilder::new(&mut tree, 0);
         b.deposit(depots[0].clone()).unwrap();
         let (u1, t1) = (b.steps.last().unwrap().root_after.clone(), trace_root(&b.steps));
+        let steps1 = b.steps.clone();
         drop(b);
 
         let genesis = crate::transaction::L2_GENESIS_ROOT;
-        let a1 = anchor(&mut seq, 0, 1, genesis, "etat_1", 1, 5, &u1, &t1, vec![]);
+        let a1 = publish(anchor(&mut seq, 0, 1, genesis, "etat_1", 1, 5, &u1, &t1, vec![]), &steps1);
         assert!(chain.check_anchor_tx(&a1, &mut HashSet::new()).is_ok());
 
         let mut faux = a1.clone(); // le séquenceur gonfle son L2 : 6 ≠ réserve 5
@@ -2145,7 +2715,7 @@ mod l2_tests {
 
         let retrait = TransactionOutput { stealth_address: dest.clone(), kyber_capsule: crate::transaction::unpeg_capsule("WNS", 2, 0),
             aes_vault: "2".into(), amount: 2 };
-        let a2 = anchor(&mut seq, 1, 2, "etat_1", "etat_2", 2, 3, &u2, &t2, vec![retrait]);
+        let a2 = publish(anchor(&mut seq, 1, 2, "etat_1", "etat_2", 2, 3, &u2, &t2, vec![retrait]), &steps2);
         assert!(chain.check_anchor_tx(&a2, &mut HashSet::new()).is_ok());
 
         let mut fourche = a2.clone(); // maillon 2 accroché à la mauvaise racine
@@ -2203,6 +2773,606 @@ mod l2_tests {
     }
 	
     #[test]
+    fn contestation_d_un_ancrage_frauduleux() {
+        let path = std::env::temp_dir().join(format!("wattcoin_challenge_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+
+        let mut seq = wots::HyperKeys::new(&[9u8; 32], 0);
+        let r = hex::encode(seq.root());
+        let user_addr = format!("kyberB64.{}", hex::encode([3u8; 32]));
+        let mut voleur_keys = wots::HyperKeys::new(&[6u8; 32], 0);
+        let voleur = format!("kyberB64.{}", hex::encode(voleur_keys.root()));
+        let lock = tx(TransactionType::L2BridgeLock { l2_target_name: "WNS".into(), l2_receiver_pubkey: user_addr }, vec![],
+            vec![TransactionOutput { stealth_address: "BRIDGE_L2_WNS".into(), kyber_capsule: "depot_1".into(), aes_vault: "5".into(), amount: 5 }]);
+        let caution = tx(TransactionType::L2Stake { l2_name: "WNS".into(), sequencer_pubkey: r.clone() }, vec![],
+            vec![TransactionOutput { stealth_address: "L2_STAKE_cle".into(), kyber_capsule: "caution_1".into(), aes_vault: "1000".into(), amount: 1_000 }]);
+        chain.push_block(&block(1, vec![caution, lock])).unwrap();
+
+        // Le séquenceur détourne le dépôt vers lui : même montant, autre propriétaire (le 1:1 n'y voit rien)
+        let mut detourne = chain.l2_deposits("WNS", 1)[0].clone();
+        detourne.stealth_address = voleur.clone();
+        let mut tree = L2Tree::new();
+        let mut b = TraceBuilder::new(&mut tree, 0);
+        b.deposit(detourne).unwrap();
+        // … puis l'encaisse : 2 Flames retirées vers le L1, 3 gardées sur le L2
+        let mut vol = Transaction { tx_type: TransactionType::Standard,
+            inputs: vec![TransactionInput { utxo_id: deposit_id("WNS", 0), amount: 5, source_height: 0, owner_otp: String::new(), owner: 0 }],
+            outputs: vec![
+                TransactionOutput { stealth_address: format!("{}{}", EXIT_PREFIX, voleur), kyber_capsule: "sortie_vol".into(), aes_vault: String::new(), amount: 2 },
+                TransactionOutput { stealth_address: voleur.clone(), kyber_capsule: "reste_vol".into(), aes_vault: String::new(), amount: 3 }],
+            fee: 0, wots_signature: None, public_key: String::new(),
+            owners: vec![crate::transaction::OwnerProof { root: hex::encode(voleur_keys.root()), signature: None }] };
+        let m = vol.hash_data();
+        vol.owners[0].signature = Some(voleur_keys.sign(0, &m, |_| false, |_| true).unwrap());
+        b.tx(vol).unwrap();
+        let steps = b.steps.clone();
+        drop(b);
+        let (u1, t1) = (steps.last().unwrap().root_after.clone(), trace_root(&steps));
+        let retrait = TransactionOutput { stealth_address: voleur.clone(), kyber_capsule: crate::transaction::unpeg_capsule("WNS", 1, 0),
+            aes_vault: "2".into(), amount: 2 };
+        let a1 = publish(anchor(&mut seq, 0, 1, crate::transaction::L2_GENESIS_ROOT, "etat_1", 1, 3, &u1, &t1, vec![retrait]), &steps);
+        assert!(chain.check_anchor_tx(&a1, &mut HashSet::new()).is_err()); // 3c-2 : le dépôt détourné est refusé dès l'ancrage
+        // Le juge reste la défense de secours : on grave l'ancrage de force pour l'éprouver
+        chain.push_block(&block(2, vec![a1])).unwrap();
+
+        let reporter = format!("kyberB64.{}", hex::encode([8u8; 32]));
+        let sp0 = StepProof { step: steps[0].clone(), path: trace_path(&steps, 0) };
+        let proof = FraudProof::BadDeposit { s: sp0.clone() };
+        // La révélation saisit la caution (1 000) : 10 au dénonciateur, 990 au loto
+        let reveal = |p: &FraudProof, who: &str| tx(TransactionType::L2Challenge { l2_name: "WNS".into(), l2_height: 1,
+            proof: bincode::serialize(p).unwrap(), reporter: who.into() },
+            vec![TransactionInput { utxo_id: "caution_1".into(), amount: 1_000, source_height: 1, owner_otp: String::new(), owner: 0 }],
+            vec![TransactionOutput { stealth_address: who.into(), kyber_capsule: "prime".into(), aes_vault: "10".into(), amount: 10 },
+                 TransactionOutput { stealth_address: "LOTTERY_RESERVE".into(), kyber_capsule: "loto".into(), aes_vault: "990".into(), amount: 990 }]);
+        let commit = |p: &FraudProof, who: &str| tx(TransactionType::L2ChallengeCommit {
+            commitment: crate::l2fraud::commitment(p, who) }, vec![], vec![]);
+
+        // Sans engagement gravé : refusée, même vraie
+        assert!(chain.check_challenge_tx(&reveal(&proof, &reporter), 3, &mut HashSet::new()).is_err());
+        chain.push_block(&block(3, vec![commit(&proof, &reporter)])).unwrap();
+
+        // Engagement gravé : recevable, une seule fois par bloc
+        let mut deja = HashSet::new();
+        assert!(chain.check_challenge_tx(&reveal(&proof, &reporter), 4, &mut deja).is_ok());
+        assert!(chain.check_challenge_tx(&reveal(&proof, &reporter), 4, &mut deja).is_err());
+        // Recopiée par un autre, sans SON engagement : refusée
+        assert!(chain.check_challenge_tx(&reveal(&proof, &voleur), 4, &mut HashSet::new()).is_err());
+        // Une preuve qui ne prouve rien, même engagée : refusée
+        let rien = FraudProof::BadFirst { s: sp0 };
+        chain.push_block(&block(4, vec![commit(&rien, &reporter)])).unwrap();
+        assert!(chain.check_challenge_tx(&reveal(&rien, &reporter), 5, &mut HashSet::new()).is_err());
+        // Fenêtre close : les retraits de l'ancrage (bloc 2) seraient déjà mûrs
+        assert!(chain.check_challenge_tx(&reveal(&proof, &reporter), 2 + UNPEG_DELAY_BLOCKS, &mut HashSet::new()).is_err());
+        // Ancrage inexistant
+        let mut ailleurs = reveal(&proof, &reporter);
+        if let TransactionType::L2Challenge { l2_height, .. } = &mut ailleurs.tx_type { *l2_height = 2; }
+        assert!(chain.check_challenge_tx(&ailleurs, 5, &mut HashSet::new()).is_err());
+
+        // La caution doit être saisie en entier, et répartie 1 % / 99 %
+        let mut sans_caution = reveal(&proof, &reporter); sans_caution.inputs.clear();
+        assert!(chain.check_challenge_tx(&sans_caution, 5, &mut HashSet::new()).is_err());
+        let mut gourmand = reveal(&proof, &reporter); gourmand.outputs[0].amount = 11; gourmand.outputs[0].aes_vault = "11".into();
+        assert!(chain.check_challenge_tx(&gourmand, 5, &mut HashSet::new()).is_err());
+        assert_eq!(chain.anchor_signer("WNS", 1), Some(r.clone()));
+
+        // Gravée : l'ancrage #1 est annulé, plus personne ne peut le contester
+        chain.push_block(&block(5, vec![reveal(&proof, &reporter)])).unwrap();
+        assert!(chain.voided_anchors("WNS").contains(&1));
+        // La caution est partie : le condamné n'est plus éligible, le loto a ses 990
+        assert!(chain.active_sequencers("WNS").is_empty());
+        assert_eq!(chain.get_jackpot_info(6).0, 990);
+        assert!(chain.check_challenge_tx(&reveal(&proof, &reporter), 6, &mut HashSet::new()).is_err());
+
+        // Annulé : le retrait du voleur ne mûrira jamais, la réserve garde l'argent, l'état revient au dernier ancrage valide
+        let id = crate::transaction::unpeg_capsule("WNS", 1, 0);
+        assert!(chain.immature_utxos(1_000).contains(&id));
+        assert_eq!(chain.bridge_reserve("WNS", 5), 5);
+        let genesis = crate::transaction::L2_GENESIS_ROOT;
+        assert_eq!(chain.last_anchor("WNS"), (0, genesis.to_string(), 0, 0));
+        assert_eq!(chain.last_utxo_root("WNS"), L2Tree::new().root());
+
+        // Le L2 repart du dernier état valide, sous un NOUVEAU numéro (#2) : #1 ne resservira jamais
+        let mut tree = L2Tree::new();
+        let mut b = TraceBuilder::new(&mut tree, 0);
+        b.deposit(chain.l2_deposits("WNS", 1)[0].clone()).unwrap();
+        let (u2, t2) = (b.steps.last().unwrap().root_after.clone(), trace_root(&b.steps));
+        let steps2 = b.steps.clone();
+        drop(b);
+        let mut seq2 = wots::HyperKeys::new(&[10u8; 32], 0);
+        chain.push_block(&block(6, vec![stake(&hex::encode(seq2.root()), "caution_2")])).unwrap();
+        assert!(chain.check_anchor_tx(&publish(anchor(&mut seq2, 0, 2, genesis, "etat_2", 1, 5, &u2, &t2, vec![]), &steps2), &mut HashSet::new()).is_ok());
+        assert!(chain.check_anchor_tx(&anchor(&mut seq2, 1, 1, genesis, "etat_2", 1, 5, &u2, &t2, vec![]), &mut HashSet::new()).is_err());
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn unstake_bloque_tant_que_l_ancrage_est_contestable() {
+        let path = std::env::temp_dir().join(format!("wattcoin_unstake_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+
+        // Une caution, retirable par la clé WOTS+ "cle" (son adresse L2_STAKE_<cle>), pour le séquenceur R
+        let mut seq = wots::HyperKeys::new(&[9u8; 32], 0);
+        let cle = vec![7u8; 32];
+        let caution = tx(TransactionType::L2Stake { l2_name: "WNS".into(), sequencer_pubkey: hex::encode(seq.root()) }, vec![],
+            vec![TransactionOutput { stealth_address: format!("L2_STAKE_{}", hex::encode(&cle)), kyber_capsule: "caution_1".into(), aes_vault: String::new(), amount: 1 }]);
+        chain.push_block(&block(1, vec![caution])).unwrap();
+
+        let mut unstake = tx(TransactionType::L2Unstake { l2_name: "WNS".into() },
+            vec![TransactionInput { utxo_id: "caution_1".into(), amount: 1, source_height: 1, owner_otp: String::new(), owner: 0 }], vec![]);
+        unstake.wots_signature = Some(wots::WotsSignature { index: 0, public_key: cle.clone(), signature_bytes: vec![] });
+
+        // Jamais ancré : libre de partir
+        assert!(chain.check_unstake_tx(&unstake, 2, &mut HashSet::new()).is_ok());
+
+        // Ancrage et unstake du même L2 dans un même bloc : refusé, dans les deux ordres
+        let genesis = crate::transaction::L2_GENESIS_ROOT;
+        let a1 = anchor(&mut seq, 0, 1, genesis, "etat_1", 1, 0, &L2Tree::new().root(), &trace_root(&[]), vec![]);
+        let mut meme_bloc = HashSet::new();
+        assert!(chain.check_anchor_tx(&a1, &mut meme_bloc).is_ok());
+        assert!(chain.check_unstake_tx(&unstake, 2, &mut meme_bloc).is_err());
+        let mut meme_bloc = HashSet::new();
+        assert!(chain.check_unstake_tx(&unstake, 2, &mut meme_bloc).is_ok());
+        assert!(chain.check_anchor_tx(&a1, &mut meme_bloc).is_err());
+
+        // R a signé l'ancrage du bloc 2 : sa caution reste saisissable pendant toute la fenêtre de contestation
+        chain.push_block(&block(2, vec![a1])).unwrap();
+        assert_eq!(chain.last_anchor_block_by("WNS", &seq.root()), Some(2));
+        assert!(chain.check_unstake_tx(&unstake, 3, &mut HashSet::new()).is_err());
+        assert!(chain.check_unstake_tx(&unstake, 2 + UNPEG_DELAY_BLOCKS - 1, &mut HashSet::new()).is_err());
+        // Fenêtre close (plus aucune contestation possible) : la caution se libère
+        assert!(chain.check_unstake_tx(&unstake, 2 + UNPEG_DELAY_BLOCKS, &mut HashSet::new()).is_ok());
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn ancrage_publie_ses_etapes() {
+        let path = std::env::temp_dir().join(format!("wattcoin_da_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+
+        let mut seq = wots::HyperKeys::new(&[9u8; 32], 0);
+        let user_addr = format!("kyberB64.{}", hex::encode([3u8; 32]));
+        let lock = tx(TransactionType::L2BridgeLock { l2_target_name: "WNS".into(), l2_receiver_pubkey: user_addr }, vec![],
+            vec![TransactionOutput { stealth_address: "BRIDGE_L2_WNS".into(), kyber_capsule: "depot_1".into(), aes_vault: "5".into(), amount: 5 }]);
+        chain.push_block(&block(1, vec![stake(&hex::encode(seq.root()), "caution_1"), lock])).unwrap();
+
+        let mut tree = L2Tree::new();
+        let mut b = TraceBuilder::new(&mut tree, 0);
+        b.deposit(chain.l2_deposits("WNS", 1)[0].clone()).unwrap();
+        let steps = b.steps.clone();
+        drop(b);
+        let (u1, t1) = (steps[0].root_after.clone(), trace_root(&steps));
+        let genesis = crate::transaction::L2_GENESIS_ROOT;
+        let a1 = publish(anchor(&mut seq, 0, 1, genesis, "etat_1", 1, 5, &u1, &t1, vec![]), &steps);
+        assert!(chain.check_anchor_tx(&a1, &mut HashSet::new()).is_ok());
+        assert_eq!(a1.l2_data_len() as u64, bincode::serialized_size(&steps).unwrap());
+
+        // Étapes absentes : invalide, même bien signé (personne ne pourrait le contester)
+        let mut cache = a1.clone();
+        if let TransactionType::L2Anchor { steps, .. } = &mut cache.tx_type { steps.clear(); }
+        assert!(chain.check_anchor_tx(&cache, &mut HashSet::new()).is_err());
+        // Étapes d'une AUTRE trace (dépôt gonflé) : ne correspondent pas à trace_root
+        let mut autre = steps.clone();
+        if let StepKind::Deposit { output, .. } = &mut autre[0].kind { output.amount = 1_000; }
+        assert!(chain.check_anchor_tx(&publish(a1.clone(), &autre), &mut HashSet::new()).is_err());
+        // Un octet de trop : encodage non canonique
+        let mut gras = a1.clone();
+        if let TransactionType::L2Anchor { steps, .. } = &mut gras.tx_type { steps.push(0); }
+        assert!(chain.check_anchor_tx(&gras, &mut HashSet::new()).is_err());
+
+        // Les étapes sont HORS du hash : sans elles (bloc élagué), même hash de TX, même tx_root
+        assert_eq!(cache.hash_data(), a1.hash_data());
+        assert_eq!(cache.l2_data_len(), 0);
+        assert_eq!(block(2, vec![cache]).calculate_tx_root(), block(2, vec![a1]).calculate_tx_root());
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn trace_incoherente_refusee_des_l_ancrage() {
+        let path = std::env::temp_dir().join(format!("wattcoin_struct_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+
+        let mut seq = wots::HyperKeys::new(&[9u8; 32], 0);
+        let mut user = wots::HyperKeys::new(&[3u8; 32], 0);
+        let user_addr = format!("kyberB64.{}", hex::encode(user.root()));
+        let lock = tx(TransactionType::L2BridgeLock { l2_target_name: "WNS".into(), l2_receiver_pubkey: user_addr.clone() }, vec![],
+            vec![TransactionOutput { stealth_address: "BRIDGE_L2_WNS".into(), kyber_capsule: "depot_1".into(), aes_vault: "5".into(), amount: 5 }]);
+        chain.push_block(&block(1, vec![stake(&hex::encode(seq.root()), "caution_1"), lock])).unwrap();
+
+        // La trace honnête : le dépôt, puis 2 Flames retirées vers le L1 (3 restent sur le L2)
+        let dest = format!("kyberB64.{}", hex::encode([4u8; 32]));
+        let mut t = Transaction { tx_type: TransactionType::Standard,
+            inputs: vec![TransactionInput { utxo_id: deposit_id("WNS", 0), amount: 5, source_height: 0, owner_otp: String::new(), owner: 0 }],
+            outputs: vec![
+                TransactionOutput { stealth_address: format!("{}{}", EXIT_PREFIX, dest), kyber_capsule: "sortie_l1".into(), aes_vault: String::new(), amount: 2 },
+                TransactionOutput { stealth_address: user_addr.clone(), kyber_capsule: "monnaie".into(), aes_vault: String::new(), amount: 3 }],
+            fee: 0, wots_signature: None, public_key: String::new(),
+            owners: vec![crate::transaction::OwnerProof { root: hex::encode(user.root()), signature: None }] };
+        let m = t.hash_data();
+        t.owners[0].signature = Some(user.sign(0, &m, |_| false, |_| true).unwrap());
+        let mut tree = L2Tree::new();
+        let mut b = TraceBuilder::new(&mut tree, 0);
+        b.deposit(chain.l2_deposits("WNS", 1)[0].clone()).unwrap();
+        b.tx(t).unwrap();
+        let steps = b.steps.clone();
+        drop(b);
+        let u = steps[1].root_after.clone();
+        let retrait = TransactionOutput { stealth_address: dest.clone(), kyber_capsule: crate::transaction::unpeg_capsule("WNS", 1, 0),
+            aes_vault: "2".into(), amount: 2 };
+        let genesis = crate::transaction::L2_GENESIS_ROOT;
+        // Un ancrage BIEN SIGNÉ par le séquenceur élu, étapes publiées et conformes à trace_root
+        let ancre = |seq: &mut wots::HyperKeys, leaf: u64, u: &TreeRoot, s: &[Step], w: TransactionOutput|
+            publish(anchor(seq, leaf, 1, genesis, "etat_1", 1, 3, u, &trace_root(s), vec![w]), s);
+        assert!(chain.check_anchor_tx(&ancre(&mut seq, 0, &u, &steps, retrait.clone()), &mut HashSet::new()).is_ok());
+
+        // Retrait payé sur le L1 ailleurs que la sortie EXIT_ de la trace
+        let mut ailleurs = retrait.clone(); ailleurs.stealth_address = format!("kyberB64.{}", hex::encode([5u8; 32]));
+        assert!(chain.check_anchor_tx(&ancre(&mut seq, 1, &u, &steps, ailleurs), &mut HashSet::new()).is_err());
+        // Arbre déclaré ≠ arrivée de la trace (même somme : le 1:1 n'y voit rien)
+        let mut autre = u.clone(); autre.next_index += 1;
+        assert!(chain.check_anchor_tx(&ancre(&mut seq, 2, &autre, &steps, retrait.clone()), &mut HashSet::new()).is_err());
+        // Deux étapes qui ne s'enchaînent pas
+        let mut casse = steps.clone(); casse[1].root_before.next_index += 1;
+        assert!(chain.check_anchor_tx(&ancre(&mut seq, 3, &u, &casse, retrait.clone()), &mut HashSet::new()).is_err());
+        // Trace qui ne part pas du dernier ancrage valide
+        let mut decale = steps.clone(); decale[0].root_before.next_index += 1;
+        assert!(chain.check_anchor_tx(&ancre(&mut seq, 4, &u, &decale, retrait.clone()), &mut HashSet::new()).is_err());
+
+        // Dépôt détourné : même montant, autre propriétaire (le 1:1 n'y voit rien)
+        let mut detourne = chain.l2_deposits("WNS", 1)[0].clone();
+        detourne.stealth_address = format!("kyberB64.{}", hex::encode([6u8; 32]));
+        let mut tree = L2Tree::new();
+        let mut b = TraceBuilder::new(&mut tree, 0);
+        b.deposit(detourne).unwrap();
+        let vol = b.steps.clone();
+        drop(b);
+        let a_vol = publish(anchor(&mut seq, 5, 1, genesis, "etat_1", 1, 5, &vol[0].root_after, &trace_root(&vol), vec![]), &vol);
+        assert!(chain.check_anchor_tx(&a_vol, &mut HashSet::new()).is_err());
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn etapes_elaguees_apres_la_retention() {
+        let path = std::env::temp_dir().join(format!("wattcoin_prune_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+
+        let mut seq = wots::HyperKeys::new(&[9u8; 32], 0);
+        let user_addr = format!("kyberB64.{}", hex::encode([3u8; 32]));
+        let lock = tx(TransactionType::L2BridgeLock { l2_target_name: "WNS".into(), l2_receiver_pubkey: user_addr }, vec![],
+            vec![TransactionOutput { stealth_address: "BRIDGE_L2_WNS".into(), kyber_capsule: "depot_1".into(), aes_vault: "5".into(), amount: 5 }]);
+        chain.push_block(&block(1, vec![stake(&hex::encode(seq.root()), "caution_1"), lock])).unwrap();
+
+        let mut tree = L2Tree::new();
+        let mut b = TraceBuilder::new(&mut tree, 0);
+        b.deposit(chain.l2_deposits("WNS", 1)[0].clone()).unwrap();
+        let steps = b.steps.clone();
+        drop(b);
+        let genesis = crate::transaction::L2_GENESIS_ROOT;
+        let a1 = publish(anchor(&mut seq, 0, 1, genesis, "etat_1", 1, 5, &steps[0].root_after, &trace_root(&steps), vec![]), &steps);
+
+        // Élagué : accepté SEULEMENT comme ancrage enterré (vieux bloc), jamais à l'entrée (mempool, minage, bloc récent)
+        let mut elague = a1.clone();
+        if let TransactionType::L2Anchor { steps, .. } = &mut elague.tx_type { steps.clear(); }
+        assert!(chain.check_anchor(&elague, &mut HashSet::new(), false).is_ok());
+        assert!(chain.check_anchor_tx(&elague, &mut HashSet::new()).is_err());
+
+        // Gravé au bloc 2 : les étapes restent pendant toute la rétention, puis sont élaguées
+        chain.push_block(&block(2, vec![a1.clone()])).unwrap();
+        let donnees = |chain: &Blockchain| chain.get_block_by_height(2).unwrap().transactions[0].l2_data_len();
+        for h in 3..2 + L2_DATA_RETENTION_BLOCKS { chain.push_block(&block(h, vec![])).unwrap(); }
+        assert!(donnees(&chain) > 0);
+        chain.push_block(&block(2 + L2_DATA_RETENTION_BLOCKS, vec![])).unwrap();
+        assert_eq!(donnees(&chain), 0);
+        // Hors du hash : le bloc élagué garde son tx_root (donc son hash), et l'ancrage reste lisible
+        assert_eq!(chain.get_block_by_height(2).unwrap().calculate_tx_root(), block(2, vec![a1]).calculate_tx_root());
+        assert_eq!(chain.last_anchor("WNS"), (1, "etat_1".to_string(), 1, 5));
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn adresse_du_mineur_scellee_dans_l_en_tete() {
+        let coinbase = |addr: &str| tx(TransactionType::Coinbase, vec![],
+            vec![TransactionOutput { stealth_address: format!("COINBASE_{}", addr), kyber_capsule: "cb".into(), aes_vault: "1".into(), amount: 1 }]);
+        let mut b = block(1, vec![coinbase("mineur_A")]);
+        b.header.miner_address = "mineur_A".into();
+        assert!(b.coinbase_matches_header());
+
+        // L'en-tête seul porte tout ce que la PoW scelle : changer l'adresse change les données hachées…
+        let avant = b.header.pow_data();
+        b.header.miner_address = "mineur_B".into();
+        assert_ne!(b.header.pow_data(), avant);
+        // … et la coinbase ne paie plus le mineur de l'en-tête : bloc refusé
+        assert!(!b.coinbase_matches_header());
+
+        // Pas de coinbase, ou pas en première position : refusé
+        assert!(!block(1, vec![]).coinbase_matches_header());
+        let mut b2 = block(1, vec![stake("r", "c"), coinbase("mineur_A")]);
+        b2.header.miner_address = "mineur_A".into();
+        assert!(!b2.coinbase_matches_header());
+    }
+
+    #[test]
+    fn cible_scellee_et_en_tete_canonique() {
+        let mut h = block(1, vec![]).header;
+        h.target_hex = crate::block::target_hex(&(BigUint::from_bytes_be(&[0xFF; 32]) >> INITIAL_DIFFICULTY_SHIFT));
+        assert_eq!(h.target_hex.len(), 64);
+
+        // La cible est scellée : la changer change les données hachées
+        let avant = h.pow_data();
+        let mut h2 = h.clone(); h2.target_hex = "f".repeat(64);
+        assert_ne!(h2.pow_data(), avant);
+
+        // Écriture canonique : décaler une frontière entre deux champs ne donne JAMAIS les mêmes données
+        // (l'ancienne concaténation donnait "123ab" dans les deux cas)
+        let (mut a, mut b) = (h.clone(), h.clone());
+        a.nonce = 12; a.l2_root = "3ab".into();
+        b.nonce = 123; b.l2_root = "ab".into();
+        assert_ne!(a.pow_data(), b.pow_data());
+
+        // Une part de minage se vérifie sur la MÊME définition que l'en-tête candidat qui l'a produite
+        h.miner_address = "mineur_A".into(); h.previous_hash = "p".into(); h.nonce = 42;
+        h.l2_root = "racine_l2".into(); h.tx_root = "racine_tx".into(); h.timestamp = 7;
+        let roots = format!("{}|{}|{}", h.l2_root, h.tx_root, h.nonce);
+        assert_eq!(BlockHeader::share_pow_data("mineur_A", 1, 7, "p", 42, &h.target_hex, &roots), h.pow_data());
+    }
+
+    #[test]
+    fn target_hex_falsifie_refuse() {
+        let path = std::env::temp_dir().join(format!("wattcoin_target_hex_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let genesis = chain.get_last_block();
+
+        let coinbase = tx(TransactionType::Coinbase, vec![],
+            vec![TransactionOutput { stealth_address: "COINBASE_mineur_A".into(), kyber_capsule: "cb".into(), aes_vault: "1".into(), amount: 1 }]);
+        let mut b = block(1, vec![coinbase]);
+        b.header.previous_hash = genesis.header.hash.clone();
+        b.header.timestamp = genesis.header.timestamp + 120;
+        b.header.miner_address = "mineur_A".into();
+        b.header.tx_root = b.calculate_tx_root();
+
+        // Cible gonflée (les parts du bloc suivant deviendraient gratuites) : refusé
+        b.header.target_hex = "f".repeat(64);
+        let e = chain.validate_and_add_external_block(b.clone(), 1).unwrap_err();
+        assert!(e.contains("target_hex"), "{}", e);
+
+        // Bonne cible : la règle passe (le bloc tombe ensuite sur son faux hash, pas sur la cible)
+        b.header.target_hex = crate::block::target_hex(&chain.target);
+        let e = chain.validate_and_add_external_block(b, 1).unwrap_err();
+        assert!(!e.contains("target_hex"), "{}", e);
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn reajustement_une_seule_definition() {
+        // L'ANCIENNE formule, recopiée telle quelle (calculate_total_work avant 3c-4b-1)
+        let ancienne = |ts: &[i64], i: usize, prev: &BigUint| -> BigUint {
+            let max_target = BigUint::from_bytes_be(&[0xFF; 32]);
+            let start_idx = if i > FENETRE_DIFFICULTY { i - FENETRE_DIFFICULTY } else { 0 };
+            let (mut total_time, mut num_blocks) = (0u64, 0u64);
+            for j in (start_idx + 1)..i {
+                let mut t = ts[j] - ts[j - 1];
+                if t > (EXPECTED_BLOCK_TIME * 3) as i64 { t = (EXPECTED_BLOCK_TIME * 3) as i64; }
+                if t <= 0 { t = 1; }
+                total_time += t as u64;
+                num_blocks += 1;
+            }
+            if num_blocks == 0 { return prev.clone(); }
+            let damped_time = (total_time / num_blocks + EXPECTED_BLOCK_TIME * 2) / 3;
+            let t = prev * damped_time / EXPECTED_BLOCK_TIME;
+            if t > max_target { max_target } else { t }
+        };
+
+        // Temps irréguliers (rafales, pannes, horloge qui recule), bien au-delà de la fenêtre glissante
+        let deltas = [30i64, 400, 90, 5, 250, 120, 0, 700, 15, 180, -3, 1];
+        let mut ts = vec![1_791_472_320i64];
+        for k in 0..(FENETRE_DIFFICULTY * 2 + 50) { ts.push(ts.last().unwrap() + deltas[k % deltas.len()]); }
+
+        let initiale = BigUint::from_bytes_be(&[0xFF; 32]) >> INITIAL_DIFFICULTY_SHIFT;
+        let (mut a, mut n) = (initiale.clone(), initiale);
+        for i in 2..ts.len() {
+            a = ancienne(&ts, i, &a);
+            n = next_target(&n, &ts[i.saturating_sub(FENETRE_DIFFICULTY)..i]);
+            assert_eq!(a, n, "cible du bloc {}", i);
+        }
+    }
+
+    #[test]
+    fn index_des_en_tetes_et_travail_cumule() {
+        let path = std::env::temp_dir().join(format!("wattcoin_headers_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let genesis = chain.get_last_block();
+        assert_eq!(chain.chain_work(), block_work(&initial_target()));
+
+        // 30 blocs chaînés aux temps irréguliers, chacun portant la cible du consensus
+        let mut blocks = vec![genesis.clone()];
+        for (i, dt) in [30i64, 400, 90, 5, 250, 120].iter().cycle().take(30).enumerate() {
+            let prev = blocks.last().unwrap().header.clone();
+            let mut b = block(i as u64 + 1, vec![]);
+            b.header.previous_hash = prev.hash.clone();
+            b.header.timestamp = prev.timestamp + dt;
+            b.header.target_hex = crate::block::target_hex(&chain.target);
+            chain.push_block(&b).unwrap();
+            chain.update_target();
+            blocks.push(b);
+        }
+        // Le travail lu dans l'index (un accès) = celui recalculé sur toute la chaîne
+        let travail = chain.chain_work();
+        assert_eq!(travail, Blockchain::calculate_total_work(&blocks).0);
+        let tete = blocks.last().unwrap().header.hash.clone();
+        assert_eq!(chain.header_entry(&tete).unwrap().header.index, 30);
+
+        // Index perdu (base d'avant 3c-4b-2) : il se reconstruit au démarrage, à l'identique
+        chain.db.drop_tree("headers").unwrap();
+        assert!(chain.header_entry(&tete).is_none());
+        drop(chain);
+        let chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(chain.chain_work(), travail);
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn verification_pure_d_un_en_tete() {
+        // Preuve de travail JOUET (SHA-256 au lieu de RandomX) : la règle testée est la même
+        let pow = |h: &BlockHeader| -> Vec<u8> { sha2::Sha256::digest(h.pow_data().as_bytes()).to_vec() };
+        let mine = |parent: &BlockHeader, dt: i64, window: &[i64]| -> BlockHeader {
+            let parent_target = BigUint::parse_bytes(parent.target_hex.as_bytes(), 16).unwrap();
+            let target = if parent.index + 1 >= 2 { next_target(&parent_target, window) } else { initial_target() };
+            let mut h = BlockHeader { index: parent.index + 1, timestamp: parent.timestamp + dt, previous_hash: parent.hash.clone(),
+                hash: String::new(), nonce: 0, target_hex: crate::block::target_hex(&target), l2_root: String::new(),
+                tx_root: String::new(), miner_address: "mineur_A".into() };
+            loop {
+                let d = pow(&h);
+                if BigUint::from_bytes_be(&d) <= target { h.hash = hex::encode(d); return h; }
+                h.nonce += 1;
+            }
+        };
+
+        // Une branche honnête de 3 en-têtes au-dessus du genesis : acceptée, le travail ne fait que croître
+        let now = 1_791_472_320 + 10_000;
+        let mut entries = vec![HeaderEntry::genesis(Block::genesis().header)];
+        let mut window = vec![entries[0].header.timestamp];
+        for dt in [100i64, 130, 90] {
+            let parent = entries.last().unwrap().clone();
+            let h = mine(&parent.header, dt, &window);
+            let e = verify_header(&h, &parent, &window, now, &pow).unwrap();
+            assert!(e.work() > parent.work());
+            window.push(h.timestamp);
+            entries.push(e);
+        }
+
+        // Chaque fraude, sur le dernier en-tête : refusée pour SA raison
+        let (parent, w, bon) = (entries[2].clone(), &window[..3], entries[3].header.clone());
+        let motif = |h: BlockHeader| verify_header(&h, &parent, w, now, &pow).unwrap_err();
+        let mut h = bon.clone(); h.index += 1;                         assert!(motif(h).contains("parent"));
+        let mut h = bon.clone(); h.previous_hash = "autre".into();     assert!(motif(h).contains("parent"));
+        let mut h = bon.clone(); h.timestamp = parent.header.timestamp; assert!(motif(h).contains("recule"));
+        let mut h = bon.clone(); h.timestamp = now + MAX_FUTURE_DRIFT + 1; assert!(motif(h).contains("futur"));
+        let mut h = bon.clone(); h.target_hex = "f".repeat(64);        assert!(motif(h).contains("target_hex"));
+        let mut h = bon.clone(); h.miner_address = "voleur".into();    assert!(motif(h).contains("hash falsifié"));
+        // Vrai hash, mais au-dessus de la cible
+        let target = BigUint::parse_bytes(bon.target_hex.as_bytes(), 16).unwrap();
+        let mut h = bon.clone();
+        loop { h.nonce += 1; let d = pow(&h); if BigUint::from_bytes_be(&d) > target { h.hash = hex::encode(d); break; } }
+        assert!(motif(h).contains("difficulté"));
+    }
+
+    /// n blocs chaînés au-dessus de la tête (cibles du consensus, hash factices "h<i>")
+    fn chaine(chain: &mut Blockchain, n: u64) -> Vec<Block> {
+        let mut blocks = vec![chain.get_last_block()];
+        for i in 1..=n {
+            let prev = blocks.last().unwrap().header.clone();
+            let mut b = block(i, vec![]);
+            b.header.previous_hash = prev.hash.clone();
+            b.header.timestamp = prev.timestamp + 120;
+            b.header.target_hex = crate::block::target_hex(&chain.target);
+            chain.push_block(&b).unwrap();
+            chain.update_target();
+            blocks.push(b);
+        }
+        blocks
+    }
+
+    #[test]
+    fn localisateurs_et_reponse_en_tetes() {
+        let path = std::env::temp_dir().join(format!("wattcoin_locators_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let blocks = chaine(&mut chain, 30);
+
+        let loc = chain.locators();
+        assert_eq!(loc.first(), Some(&blocks[30].header.hash)); // la tête d'abord
+        assert_eq!(loc.last(), Some(&blocks[0].header.hash));   // le genesis toujours
+        assert!(loc.len() < 20);                                 // dense près de la tête, puis exponentiel
+
+        // Le répondeur part du premier localisateur qu'il trouve SUR SA chaîne active, et borne sa réponse
+        let idx = |v: Vec<BlockHeader>| v.iter().map(|h| h.index).collect::<Vec<_>>();
+        assert_eq!(idx(chain.headers_after(&["inconnu".into(), blocks[10].header.hash.clone()], 5)), vec![11, 12, 13, 14, 15]);
+        assert!(chain.headers_after(&[blocks[30].header.hash.clone()], 5).is_empty()); // déjà à jour
+        assert_eq!(idx(chain.headers_after(&[], 3)), vec![1, 2, 3]);                    // rien en commun : depuis le genesis
+
+        // Pénalité de réorganisation : une seule définition
+        assert_eq!(penalized_work(BigUint::from(1024u32), 10), BigUint::from(1024u32));
+        assert_eq!(penalized_work(BigUint::from(1024u32), 12), BigUint::from(256u32));
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn synchro_des_en_tetes_d_une_branche() {
+        // Preuve de travail JOUET (SHA-256 de graine ‖ pow_data) : les règles testées sont les mêmes
+        let pow = |seed: &str, h: &BlockHeader| -> Vec<u8> { sha2::Sha256::digest(format!("{}{}", seed, h.pow_data()).as_bytes()).to_vec() };
+        let mine = |parent: &BlockHeader, window: &mut Vec<i64>, n: usize, seed: &str| -> Vec<BlockHeader> {
+            let (mut out, mut p) = (Vec::new(), parent.clone());
+            for _ in 0..n {
+                let parent_target = BigUint::parse_bytes(p.target_hex.as_bytes(), 16).unwrap();
+                let target = if p.index + 1 >= 2 { next_target(&parent_target, window) } else { initial_target() };
+                let mut h = BlockHeader { index: p.index + 1, timestamp: p.timestamp + 100, previous_hash: p.hash.clone(), hash: String::new(),
+                    nonce: 0, target_hex: crate::block::target_hex(&target), l2_root: String::new(), tx_root: String::new(), miner_address: "m".into() };
+                loop { let d = pow(seed, &h); if BigUint::from_bytes_be(&d) <= target { h.hash = hex::encode(d); break; } h.nonce += 1; }
+                window.push(h.timestamp);
+                p = h.clone();
+                out.push(h);
+            }
+            out
+        };
+
+        let path = std::env::temp_dir().join(format!("wattcoin_headersync_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let g = chain.get_last_block().header;
+        let now = g.timestamp + 100_000;
+        let branche = mine(&g, &mut vec![g.timestamp], 12, &g.hash);
+
+        // Nœud neuf (genesis seul) : la branche est vérifiée lot par lot, plus lourde dès le premier lot, puis écrite dans l'index
+        assert!(chain.start_header_sync("inconnu").is_none()); // parent hors de notre chaîne : ignoré, sans bannir
+        let mut sync = chain.start_header_sync(&g.hash).unwrap();
+        sync.extend(&branche[..5], &g.hash, now, &pow).unwrap();
+        assert!(chain.branch_is_heavier(&sync));
+        chain.store_branch(&mut sync);
+        assert!(sync.pending.is_empty() && chain.header_entry(&branche[4].hash).is_some());
+        sync.extend(&branche[5..], &g.hash, now, &pow).unwrap(); // lot suivant
+        assert_eq!(sync.tip.header.index, 12);
+
+        // Lot frauduleux : erreur, et RIEN n'est gardé
+        let mut s2 = chain.start_header_sync(&g.hash).unwrap();
+        let mut faux = branche[..3].to_vec(); faux[2].nonce += 1;
+        assert!(s2.extend(&faux, &g.hash, now, &pow).is_err());
+        assert!(s2.pending.is_empty() && s2.tip.header.index == 0);
+        assert!(s2.extend(&branche[1..3], &g.hash, now, &pow).is_err()); // ne prolonge pas la tête de la branche
+
+        // Notre chaîne passe à 30 blocs : la même branche de 12 (fourche à 30 de profondeur, pénalisée) est plus légère
+        chaine(&mut chain, 30);
+        let mut s3 = chain.start_header_sync(&g.hash).unwrap();
+        s3.extend(&branche, &g.hash, now, &pow).unwrap();
+        assert!(!chain.branch_is_heavier(&s3));
+        assert_eq!(s3.ancestor, 0);
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
     fn difficulte_identique_apres_redemarrage() {
         let path = std::env::temp_dir().join(format!("wattcoin_target_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
@@ -2220,6 +3390,370 @@ mod l2_tests {
         let running = chain.target.clone();
         chain.recalculate_target_from_scratch(); // le même nœud après un redémarrage
         assert_eq!(chain.target, running);
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn reponse_blocs_bornee_en_octets() {
+        let path = std::env::temp_dir().join(format!("wattcoin_blocks_after_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let blocks = chaine(&mut chain, 30);
+        let idx = |v: Vec<Block>| v.iter().map(|b| b.header.index).collect::<Vec<_>>();
+        let taille = bincode::serialized_size(&blocks[11]).unwrap() as usize;
+        let from = blocks[10].header.hash.clone();
+
+        assert_eq!(idx(chain.blocks_after(&from, 3 * taille)), vec![11, 12, 13]); // le lot s'arrête avant de déborder
+        assert_eq!(idx(chain.blocks_after(&from, 0)), vec![11]);                  // toujours au moins 1 bloc
+        assert_eq!(chain.blocks_after(&from, usize::MAX).len(), 20);              // jusqu'à la tête
+        assert!(chain.blocks_after(&blocks[30].header.hash, usize::MAX).is_empty()); // déjà à jour
+        assert!(chain.blocks_after("inconnu", usize::MAX).is_empty());               // hors de notre chaîne : rien
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn corps_conforme_a_son_en_tete_verifie() {
+        let path = std::env::temp_dir().join(format!("wattcoin_check_body_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let g = chain.get_last_block().header;
+
+        let coinbase = tx(TransactionType::Coinbase, vec![],
+            vec![TransactionOutput { stealth_address: "COINBASE_mineur_A".into(), kyber_capsule: "cb".into(), aes_vault: "1".into(), amount: 1 }]);
+        let mut b = block(1, vec![coinbase]);
+        b.header.previous_hash = g.hash.clone();
+        b.header.timestamp = g.timestamp + 120;
+        b.header.miner_address = "mineur_A".into();
+        b.header.target_hex = crate::block::target_hex(&chain.target);
+        b.header.tx_root = b.calculate_tx_root();
+        b.header.hash = format!("0000{}", "a".repeat(60)); // sous la cible, mais PAS le vrai RandomX
+
+        // En-tête non vérifié : aucun corps accepté, et la validation refait RandomX (faux hash : refusé)
+        assert!(chain.check_body(&b, &g.hash).unwrap_err().contains("index"));
+        let e = chain.validate_and_add_external_block(b.clone(), 1).unwrap_err();
+        assert!(e.contains("Hash frauduleux"), "{}", e);
+
+        // En-tête vérifié (dans l'index) : le corps conforme passe, chaque écart est refusé pour SA raison
+        chain.index_header(&b.header);
+        chain.check_body(&b, &g.hash).unwrap();
+        assert!(chain.check_body(&b, "autre").unwrap_err().contains("prolonge"));
+        let mut c = b.clone(); c.header.nonce += 1;                     assert!(chain.check_body(&c, &g.hash).unwrap_err().contains("index"));
+        let mut c = b.clone(); c.transactions[0].outputs[0].amount = 2; assert!(chain.check_body(&c, &g.hash).unwrap_err().contains("tx_root"));
+        let mut c = b.clone(); c.header.miner_address = "mineur_B".into(); c.header.hash = format!("0000{}", "b".repeat(60));
+        chain.index_header(&c.header);                                  assert!(chain.check_body(&c, &g.hash).unwrap_err().contains("coinbase"));
+
+        // Sa validation ne refait pas RandomX : le hash relu dans l'index passe, la suite des règles s'applique
+        if let Err(e) = chain.validate_and_add_external_block(b, 1) {
+            assert!(!e.contains("Hash frauduleux") && !e.contains("Hash illisible"), "{}", e);
+        }
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    /// Bloc VALIDE au-dessus de `parent` (coinbase de `montant`), cible constante (intervalles de 120 s), hash factice sous la cible
+    fn bloc_valide(parent: &BlockHeader, n: u64, montant: u64, target: &BigUint) -> Block {
+        let coinbase = tx(TransactionType::Coinbase, vec![],
+            vec![TransactionOutput { stealth_address: "COINBASE_m".into(), kyber_capsule: format!("cb{}", n), aes_vault: montant.to_string(), amount: montant }]);
+        let mut b = block(parent.index + 1, vec![coinbase]);
+        b.header.previous_hash = parent.hash.clone();
+        b.header.timestamp = parent.timestamp + 120;
+        b.header.miner_address = "m".into();
+        b.header.target_hex = crate::block::target_hex(target);
+        b.header.tx_root = b.calculate_tx_root();
+        b.header.hash = format!("0000{:060x}", n);
+        b
+    }
+
+    /// k blocs au-dessus de `parent`, en-têtes inscrits dans l'index (comme après la synchro des en-têtes). `mauvais` : coinbase gonflée
+    fn branche(chain: &Blockchain, parent: &BlockHeader, premier: u64, k: u64, mauvais: Option<u64>) -> Vec<Block> {
+        let mut out: Vec<Block> = Vec::new();
+        for i in 0..k {
+            let p = out.last().map(|b| b.header.clone()).unwrap_or_else(|| parent.clone());
+            let montant = if Some(i) == mauvais { u64::MAX / 2 } else { 1 };
+            let b = bloc_valide(&p, premier + i, montant, &chain.target);
+            chain.index_header(&b.header);
+            out.push(b);
+        }
+        out
+    }
+
+    #[test]
+    fn bascule_atomique_restauration_et_reprise() {
+        let path = std::env::temp_dir().join(format!("wattcoin_switch_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let g = chain.get_last_block().header;
+
+        // Notre chaîne : 3 blocs
+        let a = branche(&chain, &g, 1, 3, None);
+        for b in &a { chain.validate_and_add_external_block(b.clone(), b.header.index).unwrap(); }
+        let (travail, cible) = (chain.chain_work(), chain.target.clone());
+
+        // Branche de 5 blocs depuis le genesis, plus lourde dès son 4e bloc ; son 3e bloc a une coinbase gonflée
+        let mauvaise = branche(&chain, &g, 101, 5, Some(2));
+        let plan = chain.branch_plan(&mauvaise[4].header.hash).unwrap();
+        assert_eq!((plan.ancestor, plan.path.len(), plan.switch), (0, 5, 4));
+        assert!(chain.branch_plan(&a[2].header.hash).is_none()); // déjà notre chaîne : rien à faire
+
+        // Corps manquant : rien ne bouge
+        for b in &mauvaise[..3] { chain.stash_body(b).unwrap(); }
+        assert!(chain.switch_to_branch(&plan).unwrap_err().contains("manquant"));
+        assert_eq!(chain.hash_at(3), Some(a[2].header.hash.clone()));
+
+        // Corps invalide (pourtant conforme à son en-tête) : bascule tentée, puis ancienne chaîne restaurée À L'IDENTIQUE
+        chain.stash_body(&mauvaise[3]).unwrap();
+        assert!(chain.switch_to_branch(&plan).unwrap_err().contains("restaurée"));
+        assert_eq!((chain.current_height, chain.hash_at(3)), (3, Some(a[2].header.hash.clone())));
+        assert_eq!((chain.chain_work(), chain.target.clone()), (travail.clone(), cible));
+
+        // Branche honnête : bascule réussie, nos 3 blocs reviennent en orphelins
+        let bonne = branche(&chain, &g, 201, 5, None);
+        let plan = chain.branch_plan(&bonne[4].header.hash).unwrap();
+        for b in &bonne[..4] { chain.stash_body(b).unwrap(); }
+        let (orphelins, _) = chain.switch_to_branch(&plan).unwrap();
+        assert_eq!(orphelins.iter().map(|b| b.header.index).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!((chain.current_height, chain.hash_at(4)), (4, Some(bonne[3].header.hash.clone())));
+        assert!(chain.chain_work() > travail);
+        chain.validate_and_add_external_block(bonne[4].clone(), 5).unwrap(); // la suite : bloc par bloc
+
+        // Arrêt brutal en pleine bascule : au redémarrage, la chaîne sauvegardée (plus lourde) revient
+        let tete = chain.hash_at(5);
+        let stale = chain.db.open_tree("stale_blocks").unwrap();
+        for h in 1..=5u64 { stale.insert(h.to_be_bytes(), bincode::serialize(&chain.get_block_by_height(h).unwrap()).unwrap()).unwrap(); }
+        chain.truncate_to(1);
+        drop(stale);
+        drop(chain);
+        let chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        assert_eq!((chain.current_height, chain.hash_at(5)), (5, tete));
+        assert!(chain.db.open_tree("stale_blocks").unwrap().is_empty());
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    /// Microbloc VRAIMENT signé (clé WOTS+ n° `key` des 128 du séquenceur), MicroCoinbase vide, sans TX
+    fn microbloc(parent: &str, micro_index: u64, key: u32, timestamp: i64) -> crate::block::MicroBlock {
+        use sha2::Digest;
+        let graine = |i: u32| [i as u8; 32];
+        let cles: Vec<String> = (0..128).map(|i| hex::encode(wots::OneTimeKey::generate(&graine(i), 0).public_key())).collect();
+        let coinbase = tx(TransactionType::MicroCoinbase, vec![],
+            vec![TransactionOutput { stealth_address: "L2_WATT_PUB_".into(), kyber_capsule: format!("mcb{}", micro_index), aes_vault: "0".into(), amount: 0 }]);
+        let mut mb = crate::block::MicroBlock { l1_parent_hash: parent.into(), micro_index, key_index: key, timestamp, transactions: vec![coinbase],
+            sequencer_pubkey: cles[key as usize].clone(), sequencer_reward_address: String::new(),
+            sequencer_sig: wots::WotsSignature { index: 0, public_key: vec![], signature_bytes: vec![] }, merkle_proof: cles };
+        let mut txs = sha2::Sha512::new();
+        for t in &mb.transactions { txs.update(&t.hash_data()); }
+        let data = format!("{}{}{}{}{}", mb.l1_parent_hash, mb.micro_index, mb.key_index, mb.timestamp, hex::encode(txs.finalize()));
+        let mut h = [0u8; 64];
+        h.copy_from_slice(&sha2::Sha512::digest(data.as_bytes()));
+        mb.sequencer_sig = wots::OneTimeKey::generate(&graine(key), 0).sign(&h);
+        mb
+    }
+
+    #[test]
+    fn microblocs_parent_a_toute_profondeur_et_ordre() {
+        use sha2::Digest;
+        let path = std::env::temp_dir().join(format!("wattcoin_micro_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+
+        // 15 blocs dont l'en-tête engage les 128 clés du séquenceur (l2_root)
+        let racine = microbloc("x", 0, 0, 0).merkle_proof.iter().skip(1)
+            .fold(microbloc("x", 0, 0, 0).merkle_proof[0].clone(), |r, k| hex::encode(sha2::Sha512::new().chain_update(r.as_bytes()).chain_update(k.as_bytes()).finalize()));
+        let mut prev = chain.get_last_block().header;
+        for i in 1..=15u64 {
+            let mut b = block(i, vec![]);
+            b.header.previous_hash = prev.hash.clone();
+            b.header.l2_root = racine.clone();
+            b.header.target_hex = crate::block::target_hex(&chain.target);
+            chain.push_block(&b).unwrap();
+            prev = b.header;
+        }
+
+        // Parent à 12 blocs de profondeur (refusé avant le 3c-4d-1) : accepté
+        let mb1 = microbloc("h3", 1, 0, 100);
+        chain.validate_and_add_microblock(mb1.clone()).unwrap();
+        chain.validate_and_add_microblock(mb1.clone()).unwrap();                                  // doublon identique : ignoré
+        assert!(chain.validate_and_add_microblock(microbloc("h3", 1, 0, 101)).unwrap_err().contains("Conflit")); // autre contenu, même index
+
+        // Le parent ne recule pas, et doit être sur notre chaîne principale
+        assert!(chain.validate_and_add_microblock(microbloc("h2", 2, 0, 102)).unwrap_err().contains("recule"));
+        assert!(chain.validate_and_add_microblock(microbloc("inconnu", 2, 0, 102)).unwrap_err().contains("chaîne principale"));
+        chain.validate_and_add_microblock(microbloc("h3", 2, 1, 102)).unwrap();                  // même parent, clé suivante
+        chain.validate_and_add_microblock(microbloc("h5", 3, 0, 103)).unwrap();                  // parent plus récent, clé 0
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn bascule_emporte_ses_microblocs() {
+        use sha2::Digest;
+        let path = std::env::temp_dir().join(format!("wattcoin_switch_l2_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let g = chain.get_last_block().header;
+
+        // Notre chaîne : 3 blocs dont l'en-tête engage les 128 clés du séquenceur
+        let cles = microbloc("x", 0, 0, 0).merkle_proof;
+        let racine = cles.iter().skip(1)
+            .fold(cles[0].clone(), |r, k| hex::encode(sha2::Sha512::new().chain_update(r.as_bytes()).chain_update(k.as_bytes()).finalize()));
+        let mut a: Vec<Block> = Vec::new();
+        for i in 0..3u64 {
+            let p = a.last().map(|b| b.header.clone()).unwrap_or_else(|| g.clone());
+            let mut b = bloc_valide(&p, 101 + i, 1, &chain.target);
+            b.header.l2_root = racine.clone();
+            b.header.miner_address = String::new();
+            chain.push_block(&b).unwrap();
+            chain.update_target();
+            a.push(b);
+        }
+        // Microbloc #1 sur le bloc 1 (sous l'ancêtre : reste), #2 sur le bloc 3 (au-dessus : part avec la branche)
+        let mb2 = microbloc(&a[2].header.hash, 2, 0, 101);
+        chain.validate_and_add_microblock(microbloc(&a[0].header.hash, 1, 0, 100)).unwrap();
+        chain.validate_and_add_microblock(mb2.clone()).unwrap();
+        let l2 = |c: &Blockchain| c.db.open_tree("l2_blocks").unwrap().iter().keys().map(|k| u64::from_be_bytes(k.unwrap().as_ref().try_into().unwrap())).collect::<Vec<_>>();
+        let stale_l2 = |c: &Blockchain| c.db.open_tree("stale_l2").unwrap().len();
+        assert_eq!(l2(&chain), vec![1, 2]);
+
+        // Branche frauduleuse depuis le bloc 1 : échec, le microbloc #2 revient avec notre chaîne
+        let mauvaise = branche(&chain, &a[0].header, 301, 4, Some(1));
+        let plan = chain.branch_plan(&mauvaise[3].header.hash).unwrap();
+        for b in &mauvaise { chain.stash_body(b).unwrap(); }
+        assert!(chain.switch_to_branch(&plan).unwrap_err().contains("restaurée"));
+        assert_eq!((l2(&chain), stale_l2(&chain)), (vec![1, 2], 0));
+
+        // Branche honnête : le microbloc #2 part (rendu à l'appelant pour la mempool), le #1 reste
+        let bonne = branche(&chain, &a[0].header, 201, 4, None);
+        let plan = chain.branch_plan(&bonne[3].header.hash).unwrap();
+        for b in &bonne { chain.stash_body(b).unwrap(); }
+        let (_, micro) = chain.switch_to_branch(&plan).unwrap();
+        assert_eq!(micro.iter().map(|m| m.micro_index).collect::<Vec<_>>(), vec![2]);
+        assert_eq!((l2(&chain), stale_l2(&chain)), (vec![1], 0));
+
+        // Arrêt brutal juste après une bascule aboutie (stale_l2 seul) : au redémarrage, la sauvegarde L2 est oubliée
+        chain.db.open_tree("stale_l2").unwrap().insert(2u64.to_be_bytes(), bincode::serialize(&mb2).unwrap()).unwrap();
+        drop(chain);
+        let chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        assert_eq!((l2(&chain), stale_l2(&chain)), (vec![1], 0));
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn reponse_microblocs_bornee_en_octets() {
+        let path = std::env::temp_dir().join(format!("wattcoin_micro_batch_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        for i in 1..=5u64 { chain.push_microblock(&microbloc("p", i, 0, i as i64)).unwrap(); }
+        let idx = |v: Vec<crate::block::MicroBlock>| v.iter().map(|m| m.micro_index).collect::<Vec<_>>();
+        let taille = bincode::serialized_size(&microbloc("p", 1, 0, 1)).unwrap() as usize;
+
+        assert_eq!(idx(chain.micro_blocks_after(0, usize::MAX)), vec![1, 2, 3, 4, 5]);
+        assert_eq!(idx(chain.micro_blocks_after(2, usize::MAX)), vec![3, 4, 5]);   // lus à partir de l'index demandé
+        assert_eq!(idx(chain.micro_blocks_after(0, 2 * taille)), vec![1, 2]);      // plafond en octets
+        assert_eq!(idx(chain.micro_blocks_after(3, 1)), vec![4]);                  // toujours au moins un
+        assert!(chain.micro_blocks_after(5, usize::MAX).is_empty());               // à jour : réponse vide
+        assert!(chain.micro_blocks_after(u64::MAX, usize::MAX).is_empty());
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn l2_gele_refuse_ancrages_et_depots() {
+        let path = std::env::temp_dir().join(format!("wattcoin_gel_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let lock = tx(TransactionType::L2BridgeLock { l2_target_name: "WNS".into(), l2_receiver_pubkey: "kyber.r".into() }, vec![],
+            vec![TransactionOutput { stealth_address: "BRIDGE_L2_WNS".into(), kyber_capsule: "depot_0".into(), aes_vault: "5".into(), amount: 5 }]);
+
+        // Jamais ancré : le délai part du premier dépôt (bloc 1). Un L2 sans activité n'est jamais gelé.
+        chain.push_block(&block(1, vec![lock.clone()])).unwrap();
+        assert!(!chain.l2_frozen("WNS", L2_FREEZE_BLOCKS));
+        assert!(chain.l2_frozen("WNS", 1 + L2_FREEZE_BLOCKS));
+        assert!(!chain.l2_frozen("AUTRE", u64::MAX / 2));
+
+        // Un ancrage valide (bloc 2) relance le délai
+        let mut seq = wots::HyperKeys::new(&[9u8; 32], 0);
+        let a1 = anchor(&mut seq, 0, 1, crate::transaction::L2_GENESIS_ROOT, "etat", 1, 0, &L2Tree::new().root(), &trace_root(&[]), vec![]);
+        chain.push_block(&block(2, vec![a1.clone()])).unwrap();
+        assert!(!chain.l2_frozen("WNS", 1 + L2_FREEZE_BLOCKS));
+        assert!(chain.l2_frozen("WNS", 2 + L2_FREEZE_BLOCKS));
+        assert!(chain.check_deposit_tx(&lock, 3).is_ok());
+
+        // Délai écoulé : plus aucun ancrage ni dépôt, pour toujours
+        for i in 3..=(1 + L2_FREEZE_BLOCKS) { chain.push_block(&block(i, vec![])).unwrap(); }
+        assert!(chain.check_anchor_tx(&a1, &mut HashSet::new()).unwrap_err().contains("gelé"));
+        assert!(chain.check_deposit_tx(&lock, chain.current_height + 1).unwrap_err().contains("gelé"));
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    /// Sortie de secours VRAIMENT signée (feuille `leaf` de l'hypertree `keys`) vers <kyber>.<sa racine>
+    fn sortie(keys: &mut wots::HyperKeys, leaf: u64, proof: Option<(crate::l2tree::Leaf, crate::l2tree::Path)>, deposit: u64, montant: u64, fee: u64) -> Transaction {
+        let r = hex::encode(keys.root());
+        let mut t = tx(TransactionType::L2Exit { l2_name: "WNS".into(), proof, deposit, owner_otp: String::new() }, vec![],
+            vec![TransactionOutput { stealth_address: format!("kyber.{}", r), kyber_capsule: format!("sortie_{}", leaf), aes_vault: String::new(), amount: montant }]);
+        t.fee = fee;
+        t.owners = vec![crate::transaction::OwnerProof { root: r, signature: None }];
+        let msg = t.hash_data();
+        t.owners[0].signature = Some(keys.sign(leaf, &msg, |_| false, |_| true).unwrap());
+        t
+    }
+
+    #[test]
+    fn sortie_de_secours_d_un_l2_gele() {
+        let path = std::env::temp_dir().join(format!("wattcoin_sortie_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let (mut moi, autre) = (wots::HyperKeys::new(&[3u8; 32], 0), wots::HyperKeys::new(&[4u8; 32], 0));
+        let (r, r2) = (hex::encode(moi.root()), hex::encode(autre.root()));
+        let depot = |montant: u64| tx(TransactionType::L2BridgeLock { l2_target_name: "WNS".into(), l2_receiver_pubkey: format!("kyber.{}", r) }, vec![],
+            vec![TransactionOutput { stealth_address: "BRIDGE_L2_WNS".into(), kyber_capsule: format!("lock_{}", montant), aes_vault: montant.to_string(), amount: montant }]);
+
+        // Bloc 1 : dépôt #0 (100 000). Bloc 2 : ancrage couvrant le bloc 1 → arbre final : "a" (50 000, à moi), "b" (50 000, à un autre).
+        // Bloc 3 : dépôt #1 (7 000), jamais entré dans le L2.
+        let mut arbre = L2Tree::new();
+        arbre.insert(TransactionOutput { stealth_address: format!("kyber.{}", r), kyber_capsule: "a".into(), aes_vault: String::new(), amount: 50_000 }).unwrap();
+        arbre.insert(TransactionOutput { stealth_address: format!("kyber.{}", r2), kyber_capsule: "b".into(), aes_vault: String::new(), amount: 50_000 }).unwrap();
+        let mut seq = wots::HyperKeys::new(&[9u8; 32], 0);
+        let a1 = anchor(&mut seq, 0, 1, crate::transaction::L2_GENESIS_ROOT, "etat", 1, 100_000, &arbre.root(), &trace_root(&[]), vec![]);
+        chain.push_block(&block(1, vec![depot(100_000)])).unwrap();
+        chain.push_block(&block(2, vec![a1])).unwrap();
+        chain.push_block(&block(3, vec![depot(7_000)])).unwrap();
+        assert_eq!(chain.bridge_reserve("WNS", 3), 107_000);
+
+        let a = sortie(&mut moi, 0, arbre.prove_member("a"), 0, 48_000, 2_000);
+        assert!(a.is_valid());
+        assert!(a.one_time_keys().contains(&"L2EXIT_WNS_a".to_string()));
+        assert!(chain.check_exit_tx(&a, 4).unwrap_err().contains("pas gelé"));   // le séquenceur a encore la main
+
+        // Gel (bloc 2 + L2_FREEZE_BLOCKS)
+        for i in 4..=(1 + L2_FREEZE_BLOCKS) { chain.push_block(&block(i, vec![])).unwrap(); }
+        let next = chain.current_height + 1;
+        assert!(chain.check_exit_tx(&a, next).is_ok());                                                               // ma feuille
+        assert!(chain.check_exit_tx(&sortie(&mut moi, 1, arbre.prove_member("a"), 0, 48_001, 2_000), next).is_err()); // un Flame de trop
+        assert!(chain.check_exit_tx(&sortie(&mut moi, 2, arbre.prove_member("b"), 0, 48_000, 2_000), next)
+            .unwrap_err().contains("appartient"));                                                                    // la feuille d'un autre
+        let (mut gonflee, chemin) = arbre.prove_member("a").unwrap();
+        gonflee.output.amount = 90_000;
+        assert!(chain.check_exit_tx(&sortie(&mut moi, 3, Some((gonflee, chemin)), 0, 88_000, 2_000), next)
+            .unwrap_err().contains("état final"));                                                                    // feuille falsifiée
+        assert!(chain.check_exit_tx(&sortie(&mut moi, 4, None, 1, 5_000, 2_000), next).is_ok());                     // dépôt en attente
+        assert!(chain.check_exit_tx(&sortie(&mut moi, 5, None, 0, 98_000, 2_000), next).unwrap_err().contains("prouvez")); // dépôt déjà dans l'arbre
+        assert!(chain.check_exit_tx(&sortie(&mut moi, 6, None, 2, 5_000, 2_000), next).is_err());                    // dépôt inexistant
+
+        // Payée : la réserve baisse de la sortie ET des frais
+        chain.push_block(&block(next, vec![a])).unwrap();
+        assert_eq!(chain.bridge_reserve("WNS", chain.current_height), 57_000);
 
         drop(chain);
         let _ = std::fs::remove_dir_all(&path);

@@ -22,7 +22,7 @@ pub type SharedPeers = Arc<Mutex<HashSet<String>>>;
 
 
 pub const SEED_NODES: &[&str] = &[
-    "80.78.26.243:8100", // L'IP DU SERVEUR RACINE
+    "wattcoinnetwork.io:8000", // Seed racine (P2P)
 ];
 
 // ===================================================================

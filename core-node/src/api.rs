@@ -177,7 +177,7 @@ pub async fn start_api_server(
 
 	let relay_onion = warp::path!("relay_onion")
 		.and(warp::post())
-		.and(warp::body::content_length_limit(1024 * 1024 * 32)) 
+		.and(warp::body::content_length_limit(1024 * 1024 * 34)) // un ancrage porte jusqu'à 32 Mo d'étapes
 		.and(warp::body::bytes()) 
 		.then(move |body_bytes: warp::hyper::body::Bytes| {
 			let secret_for_onion = secret_for_onion.clone();
@@ -264,7 +264,7 @@ pub async fn start_api_server(
 	
 	let send_tx = warp::post()
 		.and(warp::path("send_tx"))
-		.and(warp::body::content_length_limit(1024 * 1024 * 32))
+		.and(warp::body::content_length_limit(1024 * 1024 * 34)) // un ancrage porte jusqu'à 32 Mo d'étapes
         .and(warp::body::bytes()) 
         .and(mempool_filter.clone())
         .and(chain_filter.clone()) 
@@ -1266,7 +1266,7 @@ pub async fn start_api_server(
         .allow_origins(vec![
             "http://127.0.0.1:8100", 
             "http://localhost:8100",
-            "https://wallet.wattcoin.network"
+            "https://wattcoinnetwork.io"
         ])
 		//*/
 		//.allow_any_origin()

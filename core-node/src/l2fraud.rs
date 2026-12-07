@@ -60,6 +60,38 @@ pub fn commitment(proof: &FraudProof, reporter: &str) -> String {
     hex::encode(h.finalize())
 }
 
+/// Vérifications STRUCTURELLES à l'ancrage (3c-2) : ce que BadFirst / BadLink / BadLast / BadDeposit / BadExit
+/// condamneraient, appliqué d'office sur la trace PUBLIÉE (le nœud a toutes les étapes : inutile d'attendre un contestataire).
+/// Seule la validité interne d'une étape (BadStep : signatures, soldes, preuves Merkle) reste aux contestations.
+pub fn check_structure(view: &AnchorView, steps: &[Step], deposit_of: &dyn Fn(u64) -> Option<TransactionOutput>) -> Result<(), String> {
+    // Trace vide : rien à enchaîner (l'ancrage exige déjà un arbre inchangé, sans retrait)
+    let (Some(first), Some(last)) = (steps.first(), steps.last()) else { return Ok(()) };
+    l2trace::check_first(first, &view.prev_utxo_root, view.prev_deposits).map_err(|r| format!("début : {}", r))?;
+    for p in steps.windows(2) {
+        l2trace::check_link(&p[0], &p[1]).map_err(|r| format!("étapes #{} → #{} : {}", p[0].index, p[1].index, r))?;
+    }
+    l2trace::check_last(last, steps.len() as u64, &view.utxo_root, view.deposit_count, view.withdrawals.len() as u64)
+        .map_err(|r| format!("fin : {}", r))?;
+    for s in steps {
+        // Chaque dépôt est LE k-ième dépôt réel du L1, à sa place dans l'ordre
+        if let StepKind::Deposit { k, output } = &s.kind {
+            if *k != s.deposits_before || deposit_of(*k).as_ref() != Some(output) {
+                return Err(format!("dépôt #{} inventé, falsifié ou hors de l'ordre", k));
+            }
+        }
+        // Chaque retrait payé sur le L1 est EXACTEMENT la sortie EXIT_ de la trace (adresse et montant)
+        for (i, exit) in s.exits().into_iter().enumerate() {
+            let j = s.exits_before + i as u64;
+            let dest = exit.stealth_address.strip_prefix(EXIT_PREFIX).unwrap_or_default();
+            match view.withdrawals.get(j as usize) {
+                Some(w) if w.stealth_address == dest && w.amount == exit.amount => {}
+                _ => return Err(format!("retrait #{} payé sur le L1 ≠ sortie de la trace", j)),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Juge une preuve. `deposit_of(k)` : la sortie que le k-ième dépôt réel vers ce L2 DOIT créer (lue dans la chaîne L1).
 pub fn judge(view: &AnchorView, proof: &FraudProof, deposit_of: &dyn Fn(u64) -> Option<TransactionOutput>) -> Result<String, String> {
     // Toute étape invoquée doit être DANS la trace ancrée, à son index

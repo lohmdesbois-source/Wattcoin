@@ -93,7 +93,10 @@ pub enum TransactionType {
     // Les `unpeg` PREMIÈRES sorties de la TX sont les retraits L2 → L1, payés par la réserve du pont.
     // v4 : utxo_root = arbre de l'ARGENT du L2 (sa somme EST l2_total), trace_root = les étapes qui l'ont fait bouger (contestables)
     L2Anchor { l2_name: String, l2_height: u64, prev_root: String, state_root: String, l1_height: u64, l2_total: u64,
-               utxo_root: crate::l2tree::TreeRoot, trace_root: crate::l2trace::TraceRoot, sequencer_signature: String, unpeg: u16 },
+               utxo_root: crate::l2tree::TreeRoot, trace_root: crate::l2trace::TraceRoot, sequencer_signature: String, unpeg: u16,
+               // 3c (option A) : les étapes de la trace (bincode de Vec<l2trace::Step>), PUBLIÉES avec l'ancrage.
+               // Hors du hash de la TX (élagables après la rétention) : trace_root, signé par le séquenceur, les engage.
+               steps: Vec<u8> },
 	// L'utilisateur verrouille ses WATT pour lui-même sur le L2 !
     L2BridgeLock { 
         l2_target_name: String,       // ex: "WNS"
@@ -105,6 +108,10 @@ pub enum TransactionType {
     // 2. la révélation, recevable seulement si son engagement est gravé dans un bloc ANTÉRIEUR :
     //    personne ne peut recopier la preuve et toucher la prime. `proof` = l2fraud::FraudProof (bincode)
     L2Challenge { l2_name: String, l2_height: u64, proof: Vec<u8>, reporter: String },
+    // SORTIE DE SECOURS (4a-2) : un L2 GELÉ rend son argent sur le L1, sans séquenceur. Aucune entrée L1 : la sortie prouvée
+    // (feuille + chemin dans le utxo_root du dernier ancrage valide, ou None = le dépôt en attente n° `deposit`) paie
+    // l'unique sortie + les frais. UNE preuve de propriété (owners[0]) signe toute la TX ; `owner_otp` ouvre les adresses cachées.
+    L2Exit { l2_name: String, proof: Option<(crate::l2tree::Leaf, crate::l2tree::Path)>, deposit: u64, owner_otp: String },
 }
 
 // L'Input
@@ -156,6 +163,8 @@ impl Transaction {
         temp_tx.wots_signature = None; // On exclut la signature...
         temp_tx.public_key = String::new(); // On exclut la clé publique du hash !
         for proof in temp_tx.owners.iter_mut() { proof.signature = None; } // les racines restent signées
+        // Données L2 d'un ancrage : engagées par trace_root (signé), donc hors du hash → un bloc élagué garde son tx_root
+        if let TransactionType::L2Anchor { steps, .. } = &mut temp_tx.tx_type { steps.clear(); }
         
         if let Ok(bytes) = bincode::serialize(&temp_tx) {
             hasher.update(&bytes);
@@ -179,7 +188,21 @@ impl Transaction {
         if let TransactionType::L2Anchor { sequencer_signature, .. } = &self.tx_type {
             if let Ok(s) = serde_json::from_str::<wots::HyperSignature>(sequencer_signature) { keys.push(s.one_time_key_hex()); }
         }
+        // Sortie de secours (4a-2) : chaque sortie d'un L2 ne sort qu'UNE fois (marqueur brûlé comme une clé à usage unique)
+        if let Some((l2, id)) = self.l2_exit_id() { keys.push(format!("L2EXIT_{}_{}", l2, id)); }
         keys
+    }
+
+    /// 4a-2 : (L2, identifiant) de la sortie que fait sortir un L2Exit : la feuille prouvée, ou le dépôt en attente
+    pub fn l2_exit_id(&self) -> Option<(String, String)> {
+        let TransactionType::L2Exit { l2_name, proof, deposit, .. } = &self.tx_type else { return None };
+        let id = match proof { Some((leaf, _)) => leaf.id().to_string(), None => crate::l2trace::deposit_id(l2_name, *deposit) };
+        Some((l2_name.clone(), id))
+    }
+
+    /// Octets de données L2 publiés par cette TX (les étapes d'un ancrage) : budget à part dans le bloc, hors du hash
+    pub fn l2_data_len(&self) -> usize {
+        if let TransactionType::L2Anchor { steps, .. } = &self.tx_type { steps.len() } else { 0 }
     }
 
     pub fn is_valid(&self) -> bool {
@@ -199,8 +222,11 @@ impl Transaction {
 			TransactionType::MiningShare { .. }
 		);
 
-		// 1. Bloquer les transactions sans input (SAUF consensus/mint et feeless)
-		if !is_consensus_mint && !is_feeless && self.inputs.is_empty() {
+		// Sortie de secours (4a-2) : sans entrée L1, payée par la sortie prouvée (vérifiée par check_exit_tx)
+		let is_l2_exit = matches!(self.tx_type, TransactionType::L2Exit { .. });
+
+		// 1. Bloquer les transactions sans input (SAUF consensus/mint, feeless et sortie de secours)
+		if !is_consensus_mint && !is_feeless && !is_l2_exit && self.inputs.is_empty() {
 			println!("⛔ Rejet : Transaction standard sans input.");
 			return false;
 		}
@@ -243,6 +269,11 @@ impl Transaction {
         if matches!(self.tx_type, TransactionType::L2Unstake { .. }) {
             let Some(sig) = &self.wots_signature else { return reject("unstake sans signature de caution."); };
             if !self.owners.is_empty() || !wots::Wots::verify(sig, &hash) { return reject("signature WOTS+ (unstake) invalide."); }
+        } else if is_l2_exit {
+            // Sortie de secours : aucune entrée L1, UNE preuve de propriété qui signe toute la TX (destination comprise)
+            if !self.inputs.is_empty() || self.wots_signature.is_some() || self.owners.len() != 1 { return reject("L2Exit : 0 input et exactement 1 preuve de propriété."); }
+            let (Some(root), Some(sig)) = (decode32(&self.owners[0].root), self.owners[0].signature.as_ref()) else { return reject("L2Exit : preuve de propriété invalide ou non signée."); };
+            if !sig.verify(&hash, &root) { return reject("L2Exit : signature hypertree invalide."); }
         } else if self.inputs.is_empty() {
             if self.wots_signature.is_some() || !self.owners.is_empty() { return reject("signature sur une transaction sans input."); }
         } else {
@@ -279,7 +310,7 @@ impl Transaction {
         // Nom de L2 canonique (A-Z, 0-9, _) : "wns" et "WNS" ne peuvent pas être deux L2 sur le même pont
         let l2_name = match &self.tx_type {
             TransactionType::L2Stake { l2_name, .. } | TransactionType::L2Unstake { l2_name } | TransactionType::L2Anchor { l2_name, .. }
-            | TransactionType::L2Challenge { l2_name, .. } => Some(l2_name),
+            | TransactionType::L2Challenge { l2_name, .. } | TransactionType::L2Exit { l2_name, .. } => Some(l2_name),
             TransactionType::L2BridgeLock { l2_target_name, .. } => Some(l2_target_name),
             _ => None,
         };
@@ -294,6 +325,11 @@ impl Transaction {
             if !is_kyber_owner_address(r) || r.starts_with(crate::l2trace::EXIT_PREFIX) {
                 return reject("L2BridgeLock : destinataire attendu <kyber>.<R> (ni retrait, ni R nu).");
             }
+        }
+        // Sortie de secours : UNE sortie, vers une adresse propriétaire <kyber>.<R> (ni retrait L2, ni R nu)
+        if is_l2_exit && (self.outputs.len() != 1 || !is_kyber_owner_address(&self.outputs[0].stealth_address)
+            || self.outputs[0].stealth_address.starts_with(crate::l2trace::EXIT_PREFIX)) {
+            return reject("L2Exit : exactement 1 sortie, vers une adresse <kyber>.<R>.");
         }
         // Contestation L2 : l'engagement est un SHA-512 ; la révélation porte une preuve lisible et bornée,
         // et une adresse <kyber>.<R> où verser la prime (un R nu la rendrait indépensable)
@@ -329,7 +365,8 @@ impl Transaction {
         if total_vault_size > 8_388_608 { return false; }
 
         // VÉRIFICATION MATHÉMATIQUE CLASSIQUE ET INFAILLIBLE
-        if !is_consensus_mint && !is_feeless {
+        // (L2Exit : équilibrée par check_exit_tx, le montant prouvé n'est connu que de la chaîne)
+        if !is_consensus_mint && !is_feeless && !is_l2_exit {
             let mut sum_in = 0u64;
             let mut sum_out = 0u64;
             
@@ -567,7 +604,7 @@ mod owner_tests {
         let tx = Transaction {
             tx_type: TransactionType::L2Anchor { l2_name: "WNS".into(), l2_height: 1, prev_root: L2_GENESIS_ROOT.into(),
                 state_root: "racine_etat".into(), l1_height: 5, l2_total: 1_000, utxo_root: u.clone(), trace_root: t.clone(),
-                sequencer_signature: serde_json::to_string(&sig).unwrap(), unpeg: 1 },
+                sequencer_signature: serde_json::to_string(&sig).unwrap(), unpeg: 1, steps: vec![] },
             inputs: vec![], outputs: w, fee: 0, wots_signature: None, public_key: String::new(), owners: vec![],
         };
         assert_eq!(tx.one_time_keys(), vec![leaf]); // la feuille de l'ancrage part dans spent_key_images

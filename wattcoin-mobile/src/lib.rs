@@ -328,10 +328,10 @@ static HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
     use reqwest::header;
     let mut headers = header::HeaderMap::new();
     
-    // Un faux domaine parfait pour satisfaire le parseur strict de Warp
+    // Un fdomaine pour satisfaire le parseur strict de Warp
     headers.insert(
         header::ORIGIN,
-        header::HeaderValue::from_static("https://wallet.wattcoin.network"),
+        header::HeaderValue::from_static("https://wattcoinnetwork.io"),
     );
 
     reqwest::Client::builder()
@@ -348,7 +348,7 @@ async fn node_call(method: &str, endpoint: &str, body: Option<Vec<u8>>) -> Resul
         "http://127.0.0.1:8100".to_string()
     } else {
         // En prod, on passe par le port 80 de Nginx vers le préfixe /api
-        "http://80.78.26.243/api".to_string() 
+        "https://wattcoinnetwork.io/api".to_string() 
     };
 
     // endpoint commence déjà par un "/" (ex: "/info"), donc on concatène simplement
@@ -1693,9 +1693,9 @@ pub fn save_miner_script(os: String, address: String) -> Result<String, String> 
     let short_addr = if address.len() > 15 { &address[0..15] } else { &address };
 
     let content = if os == "linux" {
-        format!("#!/bin/bash\n\n# Lancement du Nœud Wattcoin\necho \"🔥 Démarrage du Nœud pour {}...\"\n./wattcoin_core 8000 {} 80.78.26.243:8000 --live\n", short_addr, address)
+        format!("#!/bin/bash\n\n# Lancement du Nœud Wattcoin\necho \"🔥 Démarrage du Nœud pour {}...\"\n./wattcoin_core 8000 {} wattcoinnetwork.io:8000 --live\n", short_addr, address)
     } else {
-        format!("@echo off\n:: Lancement du Nœud Wattcoin\necho 🔥 Demarrage du Noeud pour {}...\nwattcoin_core.exe 8000 {} 80.78.26.243:8000 --live\npause\n", short_addr, address)
+        format!("@echo off\n:: Lancement du Nœud Wattcoin\necho 🔥 Demarrage du Noeud pour {}...\nwattcoin_core.exe 8000 {} wattcoinnetwork.io:8000 --live\npause\n", short_addr, address)
     };
 
     std::fs::write(&file_path, content).map_err(|e| format!("Erreur d'écriture : {}", e))?;

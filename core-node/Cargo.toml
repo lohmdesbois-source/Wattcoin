@@ -3,6 +3,9 @@ name = "wattcoin_core"
 version = "3.0.8"
 edition = "2024"
 
+[profile.dev.package."*"]
+opt-level = 3
+
 [dependencies]
 chrono = "0.4"
 ed25519-dalek = "2.0"

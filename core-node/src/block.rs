@@ -21,6 +21,36 @@ pub struct BlockHeader {
     pub target_hex: String,
     pub l2_root: String,           // La racine de l'Arbre du Séquenceur L2
 	pub tx_root: String,           // La racine de Merkle des transactions L1 !
+    pub miner_address: String,     // 3c-4a : l'adresse du mineur, scellée par la PoW (la coinbase DOIT la payer)
+}
+
+/// 3c-4b-0 : écriture canonique d'une cible (64 hex). Une seule définition : en-tête, validation, parts de minage.
+pub fn target_hex(target: &BigUint) -> String {
+    format!("{:0>64}", target.to_str_radix(16))
+}
+
+impl BlockHeader {
+    /// Données hachées par RandomX : TOUT ce que la preuve de travail scelle, lisible dans l'en-tête SEUL (3c-4a).
+    /// Une seule définition pour le mineur, le gossip, la synchro et la validation.
+    /// 3c-4b-0 : la cible (target_hex) est scellée, et chaque champ est préfixé par sa longueur :
+    /// deux en-têtes différents ne peuvent JAMAIS donner les mêmes données hachées.
+    pub fn pow_data(&self) -> String {
+        let fields = [self.miner_address.clone(), self.index.to_string(), self.timestamp.to_string(), self.previous_hash.clone(),
+                      self.nonce.to_string(), self.target_hex.clone(), self.l2_root.clone(), self.tx_root.clone()];
+        let mut data = String::from("wattcoin/header/v1");
+        for f in &fields { data.push_str(&format!("|{}:{}", f.len(), f)); }
+        data
+    }
+
+    /// Une part de minage est un en-tête candidat raté de peu : son hash se vérifie sur la MÊME définition.
+    /// `roots` = "l2_root|tx_root|nonce" (le public_key de la MiningShare)
+    pub fn share_pow_data(miner_address: &str, index: u64, timestamp: i64, previous_hash: &str, nonce: u64, target_hex: &str, roots: &str) -> String {
+        let mut parts = roots.split('|');
+        BlockHeader {
+            index, timestamp, previous_hash: previous_hash.to_string(), hash: String::new(), nonce, target_hex: target_hex.to_string(),
+            l2_root: parts.next().unwrap_or("").to_string(), tx_root: parts.next().unwrap_or("").to_string(), miner_address: miner_address.to_string(),
+        }.pow_data()
+    }
 }
 
 // Le MicroBloc L2 (1 seconde par bloc)
@@ -38,6 +68,11 @@ pub struct MicroBlock {
 }
 
 impl Block {
+    /// 3c-4a : la coinbase (1ʳᵉ TX) paie EXACTEMENT l'adresse du mineur scellée dans l'en-tête
+    pub fn coinbase_matches_header(&self) -> bool {
+        self.transactions.first().map_or(false, |tx| tx.tx_type == crate::transaction::TransactionType::Coinbase
+            && tx.outputs.first().map_or(false, |o| o.stealth_address == format!("COINBASE_{}", self.header.miner_address)))
+    }
     // Nouvelle fonction d'assistance pour calculer l'arbre de Merkle SHA-512
     pub fn calculate_tx_root(&self) -> String {
         if self.transactions.is_empty() {
@@ -102,6 +137,7 @@ impl Block {
             target_hex,
             l2_root: String::from("NO_L2_FOR_GENESIS"), 
             tx_root: String::new(), // On va le calculer juste en dessous
+            miner_address: String::from("GENESIS"),
         };
 
         let mut genesis_block = Block { header, transactions };
