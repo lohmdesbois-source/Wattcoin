@@ -23,6 +23,9 @@ pub static BANNED_PEERS: Lazy<Mutex<HashMap<String, i64>>> = Lazy::new(|| Mutex:
 pub static CLOSED_ORDERS: Lazy<Mutex<HashMap<String, i64>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 // Parts de minage acceptées : hash de la part -> hauteur du tour vérifié (seuls le bloc en cours et le suivant sont gardés)
 pub static SHARE_ROUNDS: Lazy<Mutex<HashMap<String, u64>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+// 4a-3d : LA reconstruction d'état L2 du nœud (une seule à la fois) : (jeton de la connexion, date de son dernier lot)
+pub static L2_STATE_SYNC: Lazy<Mutex<Option<(u32, i64)>>> = Lazy::new(|| Mutex::new(None));
+const L2_STATE_SYNC_TIMEOUT_SECS: i64 = 120; // connexion muette depuis 2 min : une autre peut reprendre (l'arbre est revidé)
 // Mempool
 pub const MAX_MEMPOOL_TXS: usize = 2000;
 pub const MAX_DEX_ORDERS: usize = 1000;
@@ -64,6 +67,10 @@ pub enum P2PMessage {
     // 3c-4c : corps de blocs par lots (≤ MAX_BLOCKS_BATCH_BYTES), après `from` sur la chaîne active du pair
     GetBlocks { from: String },
     Blocks { blocks: Vec<Block> },
+    // 4a-3d : l'état FINAL d'un L2 (ses cases), pour UN ancrage définitif précis (l2_height + hash de son bloc), à partir de la case `from`
+    GetL2State { l2_name: String, l2_height: u64, block_hash: String, from: u64 },
+    // next_index = 0 : « je n'ai pas cet état ». Lot vide : plus aucune case après `from` (fin de l'instantané)
+    L2State { l2_name: String, l2_height: u64, next_index: u64, leaves: Vec<(u64, crate::l2tree::Leaf)> },
 }
 
 // Le profil enregistré dans la base de données Sled
@@ -162,6 +169,9 @@ pub fn check_tx_admission(chain: &Blockchain, pool: &[Transaction], tx: &Transac
     chain.check_deposit_tx(tx, chain.current_height + 1)?;
     // 9 bis-ter. SORTIE DE SECOURS (4a-2) : même règle que le consensus (L2 gelé, sortie prouvée, une seule fois)
     chain.check_exit_tx(tx, chain.current_height + 1)?;
+    // 9 bis-quater. INCLUSION FORCÉE (4b-3b) : même règle que le consensus (L2 non gelé, entrées prouvées et encore là).
+    //               Une seule fois par TX L2 : son marqueur L2FORCE_ passe par tx_spent_keys (étape 6)
+    chain.check_force_tx(tx, chain.current_height + 1, &mut std::collections::HashSet::new())?;
     // 9 ter. CONTESTATION L2 : même règle que le consensus + une seule contestation par ancrage en mempool
     if let TransactionType::L2Challenge { l2_name, l2_height, .. } = &tx.tx_type {
         if pool.iter().any(|m| matches!(&m.tx_type, TransactionType::L2Challenge { l2_name: n, l2_height: h, .. } if n == l2_name && h == l2_height)) {
@@ -212,6 +222,11 @@ pub fn purge_mempool(chain: &Blockchain, pool: &mut Vec<Transaction>) {
             // 4 bis-ter. Sortie de secours (4a-2) : plus recevable (déjà sortie, réserve…) → dehors
             TransactionType::L2Exit { .. } => {
                 if chain.check_exit_tx(tx, tip + 1).is_err() { return false; }
+            }
+            // 4 bis-quater. Inclusion forcée (4b-3b) : L2 gelé, entrée dépensée depuis, ancrage visé annulé → dehors.
+            //               Ensemble VIERGE : un ancrage en attente ne doit pas l'expulser (le mineur tranche au bloc)
+            TransactionType::L2ForceTx { .. } => {
+                if chain.check_force_tx(tx, tip + 1, &mut std::collections::HashSet::new()).is_err() { return false; }
             }
             // 4 ter. Contestation L2 : engagement absent, ancrage annulé, fenêtre close ou doublon → dehors
             TransactionType::L2Challenge { .. } => {
@@ -353,6 +368,74 @@ fn apply_bodies(chain: &mut Blockchain, bs: &mut BodySync, blocks: Vec<Block>, m
     }
 }
 
+// 4a-3d : état L2 en reconstruction auprès d'UN pair
+struct L2StateSync {
+    l2_name: String,
+    l2_height: u64,
+    block_hash: String,
+    target: crate::l2tree::TreeRoot, // NOTRE utxo_root définitif : le seul juge
+    rebuild: Option<crate::l2tree::Rebuild<crate::l2tree::SledStore>>, // ouvert au premier lot
+}
+
+// 4a-3d : issue d'un lot de cases
+enum L2StateOutcome {
+    More(u64),       // lot suivant à demander à partir de cette case
+    Adopted(u64),    // état adopté (son total en Flames)
+    Lied(String),    // cases incohérentes ou racine fausse : le pair ment
+    Abandon(String), // le pair n'a pas cet état, ou notre chaîne a bougé : on arrête, sans bannir
+}
+
+// 4a-3d : un état L2 à récupérer ? On réserve LA reconstruction du nœud pour cette connexion, et on prépare la 1ʳᵉ demande
+fn start_l2_state_sync(chain: &Blockchain, token: u32, peer_ip: &str) -> Option<(L2StateSync, P2PMessage)> {
+    let (l2_name, l2_height, block_hash, target) = chain.l2_state_to_recover()?;
+    let now = chrono::Utc::now().timestamp();
+    {
+        let mut slot = L2_STATE_SYNC.lock().unwrap();
+        if matches!(*slot, Some((t, last)) if t != token && now < last + L2_STATE_SYNC_TIMEOUT_SECS) { return None; }
+        *slot = Some((token, now));
+    }
+    println!("🗃️ [L2 ÉTAT] '{}' à récupérer : demande de l'état définitif #{} au pair {}.", l2_name, l2_height, peer_ip);
+    let req = P2PMessage::GetL2State { l2_name: l2_name.clone(), l2_height, block_hash: block_hash.clone(), from: 0 };
+    Some((L2StateSync { l2_name, l2_height, block_hash, target, rebuild: None }, req))
+}
+
+fn release_l2_state_sync(token: u32) {
+    let mut slot = L2_STATE_SYNC.lock().unwrap();
+    if matches!(*slot, Some((t, _)) if t == token) { *slot = None; }
+}
+
+// 4a-3d : applique un lot de cases (verrou de la chaîne tenu : aucune écriture ne se croise avec une reprise)
+fn apply_l2_state(chain: &Blockchain, s: &mut L2StateSync, token: u32, next_index: u64, leaves: Vec<(u64, crate::l2tree::Leaf)>) -> L2StateOutcome {
+    {
+        let mut slot = L2_STATE_SYNC.lock().unwrap();
+        match slot.as_mut() {
+            Some((t, last)) if *t == token => *last = chrono::Utc::now().timestamp(),
+            _ => return L2StateOutcome::Abandon("reconstruction reprise par une autre connexion".into()),
+        }
+    }
+    if next_index == 0 { return L2StateOutcome::Abandon(format!("le pair n'a pas l'état définitif #{}", s.l2_height)); }
+    // La racine engage next_index : un autre nombre de cases ne peut pas être notre état
+    if next_index != s.target.next_index { return L2StateOutcome::Lied("prochain index ≠ celui de notre utxo_root".into()); }
+    if s.rebuild.is_none() {
+        match chain.begin_l2_state_rebuild(&s.l2_name, next_index) {
+            Ok(r) => s.rebuild = Some(r),
+            Err(e) => return L2StateOutcome::Abandon(e),
+        }
+    }
+    let Some(mut r) = s.rebuild.take() else { return L2StateOutcome::Abandon("reconstruction absente".into()) };
+    if leaves.is_empty() {
+        return match chain.finish_l2_state_rebuild(&s.l2_name, s.l2_height, &s.block_hash, r) {
+            Ok(true) => L2StateOutcome::Adopted(s.target.sum),
+            Ok(false) => L2StateOutcome::Abandon("notre chaîne a bougé pendant la récupération".into()),
+            Err(e) => L2StateOutcome::Lied(e),
+        };
+    }
+    match r.push(leaves) {
+        Ok(()) => { let from = r.next(); s.rebuild = Some(r); L2StateOutcome::More(from) }
+        Err(e) => L2StateOutcome::Lied(e),
+    }
+}
+
 // 3c-4c : relaie un bloc à tous nos pairs, sauf `except`
 fn relay_block(active_peers: &ActivePeers, except: &str, block: &Block, my_port: &str) {
     let env = P2PMessage::NewBlock { block: block.clone(), sender_port: my_port.to_string() };
@@ -490,6 +573,8 @@ pub fn start_peer_connection(
         let mut header_sync: Option<HeaderSync> = None;
         // 3c-4c : corps de la branche plus lourde en cours de téléchargement auprès de CE pair
         let mut body_sync: Option<BodySync> = None;
+        // 4a-3d : état L2 en reconstruction auprès de CE pair
+        let mut l2_state_sync: Option<L2StateSync> = None;
 
         // La boucle d'écoute existante...
         // On lit directement sur read_half
@@ -708,6 +793,11 @@ pub fn start_peer_connection(
                     if micro_blocks.is_empty() {
                         println!("✅ [SYNC] Nœud parfaitement à jour (L1 et L2). Récupération de la Mempool...");
                         send_message_to_channel(&tx, P2PMessage::GetMempool).await;
+                        // 4a-3d : un état L2 à récupérer ? On le demande à CE pair (une seule reconstruction à la fois sur le nœud)
+                        if l2_state_sync.is_none() {
+                            let start = start_l2_state_sync(&blockchain.lock().unwrap(), random_id, &peer_ip);
+                            if let Some((s, req)) = start { l2_state_sync = Some(s); send_message_to_channel(&tx, req).await; }
+                        }
                         continue;
                     }
                     
@@ -745,6 +835,57 @@ pub fn start_peer_connection(
                     // ===================================
                     // La blockchain est totalement synchronisée (L1 et L2 à jour), on aspire la mempool !
                     send_message_to_channel(&tx, P2PMessage::GetMempool).await;
+                    // 4a-3d : un état L2 à récupérer ? On le demande à CE pair (une seule reconstruction à la fois sur le nœud)
+                    if l2_state_sync.is_none() {
+                        let start = start_l2_state_sync(&blockchain.lock().unwrap(), random_id, &peer_ip);
+                        if let Some((s, req)) = start { l2_state_sync = Some(s); send_message_to_channel(&tx, req).await; }
+                    }
+                },
+
+                // 4a-3d : répondeur. Les cases de NOTRE état L2 (s'il est sûr et exactement celui demandé), lot borné en octets
+                P2PMessage::GetL2State { l2_name, l2_height, block_hash, from } => {
+                    let (bc, name) = (Arc::clone(&blockchain), l2_name.clone());
+                    let (next_index, leaves) = tokio::task::spawn_blocking(move || {
+                        let chain = bc.lock().unwrap();
+                        let batch = chain.l2_state_batch(&name, l2_height, &block_hash, from, MAX_BLOCKS_BATCH_BYTES);
+                        batch
+                    }).await.unwrap_or_default();
+                    send_message_to_channel(&tx, P2PMessage::L2State { l2_name, l2_height, next_index, leaves }).await;
+                },
+
+                // 4a-3d : un lot de cases de l'état L2 demandé (non demandé : ignoré). Adopté SEULEMENT si la racine = NOTRE utxo_root
+                P2PMessage::L2State { l2_name, l2_height, next_index, leaves } => {
+                    let Some(mut s) = l2_state_sync.take() else { continue; };
+                    if l2_name != s.l2_name || l2_height != s.l2_height { l2_state_sync = Some(s); continue; }
+                    let count = leaves.len();
+                    let bc = Arc::clone(&blockchain);
+                    let (s, outcome) = tokio::task::spawn_blocking(move || {
+                        let chain = bc.lock().unwrap();
+                        let o = apply_l2_state(&chain, &mut s, random_id, next_index, leaves);
+                        (s, o)
+                    }).await.unwrap();
+                    match outcome {
+                        L2StateOutcome::More(from) => {
+                            println!("📥 [L2 ÉTAT] '{}' : {} case(s) reçue(s) (suite à partir de la case {} / {}).", s.l2_name, count, from, s.target.next_index);
+                            let req = P2PMessage::GetL2State { l2_name: s.l2_name.clone(), l2_height: s.l2_height, block_hash: s.block_hash.clone(), from };
+                            l2_state_sync = Some(s);
+                            send_message_to_channel(&tx, req).await;
+                        }
+                        L2StateOutcome::Adopted(total) => {
+                            release_l2_state_sync(random_id);
+                            println!("✅ [L2 ÉTAT] '{}' #{} récupéré auprès d'un pair, vérifié contre NOTRE utxo_root ({} Flames).", s.l2_name, s.l2_height, total);
+                        }
+                        L2StateOutcome::Lied(e) => {
+                            release_l2_state_sync(random_id);
+                            println!("❌ [SÉCURITÉ] État L2 '{}' falsifié : {}", s.l2_name, e);
+                            ban_peer(&peer_ip, "État L2 falsifié");
+                            break;
+                        }
+                        L2StateOutcome::Abandon(e) => {
+                            release_l2_state_sync(random_id);
+                            println!("⚠️ [L2 ÉTAT] Récupération de '{}' abandonnée : {}", s.l2_name, e);
+                        }
+                    }
                 },
 
                 P2PMessage::NewBlock { block, sender_port } => {

@@ -1155,6 +1155,41 @@ pub async fn start_api_server(
             }))
         });
 		
+    // 4a-3c : PREUVE DE SORTIE DE SECOURS. La feuille et son chemin dans l'état final du L2 tenu par CE nœud :
+    // le wallet construit son L2Exit sans séquenceur. Le nœud ne fait que fournir la donnée : c'est la racine ANCRÉE
+    // qui juge (check_exit_tx refait verify_member), une preuve fausse ne passerait jamais.
+    let get_l2_exit_proof = warp::path!("l2" / "exit_proof" / String / String)
+        .and(warp::get())
+        .and(chain_filter.clone())
+        .map(|l2_name: String, id: String, chain_arc: Arc<Mutex<Blockchain>>| {
+            let chain_guard = chain_arc.lock().unwrap();
+            let Some((meta, etat)) = chain_guard.l2_state(&l2_name) else {
+                return warp::reply::json(&serde_json::json!({ "error": "aucun état final de ce L2 sur ce nœud", "l2_name": l2_name }));
+            };
+            let racine = etat.root();
+            // Une preuve ne vaut que contre le DERNIER ancrage valide (celui que check_exit_tx utilise)
+            if !meta.ok || racine != chain_guard.last_utxo_root(&l2_name) {
+                return warp::reply::json(&serde_json::json!({
+                    "error": "état de ce nœud à récupérer, ou en retard sur le dernier ancrage (encore contestable)",
+                    "l2_name": l2_name, "l2_height": meta.l2_height, "state_ok": meta.ok
+                }));
+            }
+            match etat.prove_member(&id) {
+                None => warp::reply::json(&serde_json::json!({
+                    "error": "sortie absente de l'état final (déjà dépensée, ou dépôt en attente : sortie par son numéro de dépôt)",
+                    "l2_name": l2_name, "id": id
+                })),
+                Some((leaf, path)) => warp::reply::json(&serde_json::json!({
+                    "l2_name": l2_name,
+                    "l2_height": meta.l2_height,
+                    "utxo_root": racine,
+                    "frozen": chain_guard.l2_frozen(&l2_name, chain_guard.current_height + 1),
+                    "leaf": leaf,
+                    "path": path
+                })),
+            }
+        });
+
 	// Expose la clé Kyber pour le chiffrement des Wallets
     let pubkey_clone = node_kyber_pub.clone();
     let get_pubkey = warp::path("pubkey")
@@ -1301,6 +1336,7 @@ pub async fn start_api_server(
 		.or(get_btc_txs_route)
 		.or(get_l2_status)
 		.or(get_l2_peg)
+		.or(get_l2_exit_proof) // 4a-3c : preuve de sortie de secours (feuille + chemin dans l'état final)
         .or(get_fee_schedule) // La nouvelle route dynamique pour les frais !
 		.or(get_fee_estimate) // Route pour l'explorer
 		.or(get_pubkey)

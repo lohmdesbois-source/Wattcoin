@@ -9,6 +9,9 @@ pub const MAX_OWNERS: usize = 16;
 /// Taille maximale d'une preuve de fraude révélée (une étape, ses témoins et ses chemins)
 pub const MAX_CHALLENGE_BYTES: usize = 8 * 1024 * 1024;
 
+/// 4b-1 : inclusions forcées qu'un seul ancrage peut déclarer satisfaites
+pub const MAX_FORCED_PER_ANCHOR: usize = 1024;
+
 
 // ==================== WNS (LAYER 2) ====================
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -94,6 +97,9 @@ pub enum TransactionType {
     // v4 : utxo_root = arbre de l'ARGENT du L2 (sa somme EST l2_total), trace_root = les étapes qui l'ont fait bouger (contestables)
     L2Anchor { l2_name: String, l2_height: u64, prev_root: String, state_root: String, l1_height: u64, l2_total: u64,
                utxo_root: crate::l2tree::TreeRoot, trace_root: crate::l2trace::TraceRoot, sequencer_signature: String, unpeg: u16,
+               // 4b-1 : les inclusions forcées que cet ancrage SATISFAIT (hash hex des TX forcées). Dans le hash ET signé :
+               // un nœud revenu après l'élagage des étapes relit la liste sans elles.
+               forced: Vec<String>,
                // 3c (option A) : les étapes de la trace (bincode de Vec<l2trace::Step>), PUBLIÉES avec l'ancrage.
                // Hors du hash de la TX (élagables après la rétention) : trace_root, signé par le séquenceur, les engage.
                steps: Vec<u8> },
@@ -112,6 +118,10 @@ pub enum TransactionType {
     // (feuille + chemin dans le utxo_root du dernier ancrage valide, ou None = le dépôt en attente n° `deposit`) paie
     // l'unique sortie + les frais. UNE preuve de propriété (owners[0]) signe toute la TX ; `owner_otp` ouvre les adresses cachées.
     L2Exit { l2_name: String, proof: Option<(crate::l2tree::Leaf, crate::l2tree::Path)>, deposit: u64, owner_otp: String },
+    // INCLUSION FORCÉE (4b-1) : contre la censure. Le propriétaire grave sur le L1 (TX payée comme les autres) sa transaction L2
+    // `tx` (bincode d'une Transaction Standard forçable), avec la preuve de CHAQUE entrée (feuille + chemin, même ordre)
+    // dans l'utxo_root de l'ancrage valide #l2_height. Le séquenceur doit la satisfaire dans FORCE_DELAY_BLOCKS, sinon le L2 gèle.
+    L2ForceTx { l2_name: String, l2_height: u64, tx: Vec<u8>, proofs: Vec<(crate::l2tree::Leaf, crate::l2tree::Path)> },
 }
 
 // L'Input
@@ -190,6 +200,8 @@ impl Transaction {
         }
         // Sortie de secours (4a-2) : chaque sortie d'un L2 ne sort qu'UNE fois (marqueur brûlé comme une clé à usage unique)
         if let Some((l2, id)) = self.l2_exit_id() { keys.push(format!("L2EXIT_{}_{}", l2, id)); }
+        // Inclusion forcée (4b-1) : une TX L2 n'est forcée qu'UNE fois
+        if let Some((l2, h)) = self.l2_force_id() { keys.push(format!("L2FORCE_{}_{}", l2, h)); }
         keys
     }
 
@@ -198,6 +210,13 @@ impl Transaction {
         let TransactionType::L2Exit { l2_name, proof, deposit, .. } = &self.tx_type else { return None };
         let id = match proof { Some((leaf, _)) => leaf.id().to_string(), None => crate::l2trace::deposit_id(l2_name, *deposit) };
         Some((l2_name.clone(), id))
+    }
+
+    /// 4b-1 : (L2, hash hex de la TX L2 forcée) d'un L2ForceTx : l'identifiant que l'ancrage liste dans `forced`
+    pub fn l2_force_id(&self) -> Option<(String, String)> {
+        let TransactionType::L2ForceTx { l2_name, tx, .. } = &self.tx_type else { return None };
+        let inner: Transaction = bincode::deserialize(tx).ok()?;
+        Some((l2_name.clone(), hex::encode(inner.hash_data())))
     }
 
     /// Octets de données L2 publiés par cette TX (les étapes d'un ancrage) : budget à part dans le bloc, hors du hash
@@ -310,7 +329,8 @@ impl Transaction {
         // Nom de L2 canonique (A-Z, 0-9, _) : "wns" et "WNS" ne peuvent pas être deux L2 sur le même pont
         let l2_name = match &self.tx_type {
             TransactionType::L2Stake { l2_name, .. } | TransactionType::L2Unstake { l2_name } | TransactionType::L2Anchor { l2_name, .. }
-            | TransactionType::L2Challenge { l2_name, .. } | TransactionType::L2Exit { l2_name, .. } => Some(l2_name),
+            | TransactionType::L2Challenge { l2_name, .. } | TransactionType::L2Exit { l2_name, .. }
+            | TransactionType::L2ForceTx { l2_name, .. } => Some(l2_name),
             TransactionType::L2BridgeLock { l2_target_name, .. } => Some(l2_target_name),
             _ => None,
         };
@@ -340,6 +360,28 @@ impl Transaction {
             if !is_kyber_owner_address(reporter) { return reject("L2Challenge : dénonciateur attendu <kyber>.<R>."); }
             if proof.len() > MAX_CHALLENGE_BYTES || bincode::deserialize::<crate::l2fraud::FraudProof>(proof).is_err() {
                 return reject("L2Challenge : preuve illisible ou trop lourde.");
+            }
+        }
+        // Inclusion forcée (4b-1) : une TX L2 forçable, lisible et bornée, et UNE preuve par entrée (même identifiant, même montant,
+        // et l'entrée appartient bien au signataire). L'appartenance des feuilles à la racine ancrée : check_force_tx (la chaîne).
+        if let TransactionType::L2ForceTx { tx, proofs, .. } = &self.tx_type {
+            if tx.len() > MAX_CHALLENGE_BYTES { return reject("L2ForceTx : transaction L2 trop lourde."); }
+            let Ok(inner) = bincode::deserialize::<Transaction>(tx) else { return reject("L2ForceTx : transaction L2 illisible."); };
+            if let Err(e) = crate::l2trace::check_forceable(&inner) { return reject(&format!("L2ForceTx : {}.", e)); }
+            if proofs.len() != inner.inputs.len() { return reject("L2ForceTx : une preuve par entrée."); }
+            for (input, (leaf, _)) in inner.inputs.iter().zip(proofs) {
+                let owner_ok = inner.owners.get(input.owner as usize).map_or(false, |o| can_spend(&leaf.output, &o.root, &input.owner_otp));
+                if leaf.id() != input.utxo_id || leaf.output.amount != input.amount || !owner_ok {
+                    return reject("L2ForceTx : preuve d'une autre entrée, d'un autre montant ou d'un autre propriétaire.");
+                }
+            }
+        }
+        // Ancrage (4b-1) : la liste des inclusions forcées satisfaites est bornée, sans doublon, en hash hex (SHA-512)
+        if let TransactionType::L2Anchor { forced, .. } = &self.tx_type {
+            let mut seen = std::collections::HashSet::new();
+            if forced.len() > MAX_FORCED_PER_ANCHOR
+                || forced.iter().any(|h| h.len() != 128 || hex::decode(h).is_err() || !seen.insert(h.as_str())) {
+                return reject("L2Anchor : liste des inclusions forcées invalide.");
             }
         }
         // Retraits L2 → L1 : les `unpeg` premières sorties d'un ancrage. L'identifiant UNPEG_… leur est RÉSERVÉ
@@ -412,10 +454,12 @@ pub const L2_GENESIS_ROOT: &str = "L2_GENESIS";
 /// Message signé par le séquenceur pour ancrer un état L2.
 /// Couvre le nom du L2 (pas de rejeu entre L2), le maillon (l2_height, prev_root),
 /// l'état, la hauteur L1 des dépôts couverts, le total 1:1 et CHAQUE retrait (adresse, identifiant, montant).
+/// 4b-1 : et la liste des inclusions forcées que l'ancrage déclare satisfaites.
 pub fn anchor_message(l2_name: &str, l2_height: u64, prev_root: &str, state_root: &str, l1_height: u64, l2_total: u64,
-                      utxo_root: &crate::l2tree::TreeRoot, trace_root: &crate::l2trace::TraceRoot, withdrawals: &[TransactionOutput]) -> [u8; 64] {
+                      utxo_root: &crate::l2tree::TreeRoot, trace_root: &crate::l2trace::TraceRoot, withdrawals: &[TransactionOutput],
+                      forced: &[String]) -> [u8; 64] {
     let mut h = Sha512::new();
-    h.update(b"wattcoin/l2anchor/v4");
+    h.update(b"wattcoin/l2anchor/v5"); // 4b-1 : v5 = + les inclusions forcées satisfaites
     for s in [l2_name, prev_root, state_root, utxo_root.hash.as_str(), trace_root.hash.as_str()] {
         h.update((s.len() as u64).to_be_bytes());
         h.update(s.as_bytes());
@@ -433,6 +477,12 @@ pub fn anchor_message(l2_name: &str, l2_height: u64, prev_root: &str, state_root
             h.update(s.as_bytes());
         }
         h.update(w.amount.to_be_bytes());
+    }
+    // 4b-1 : chaque inclusion forcée satisfaite (le séquenceur s'y engage par sa signature)
+    h.update((forced.len() as u64).to_be_bytes());
+    for f in forced {
+        h.update((f.len() as u64).to_be_bytes());
+        h.update(f.as_bytes());
     }
     let mut out = [0u8; 64];
     out.copy_from_slice(&h.finalize());
@@ -585,26 +635,27 @@ mod owner_tests {
         let retrait = TransactionOutput { stealth_address: format!("kyberB64.{}", hex::encode([4u8; 32])),
             kyber_capsule: unpeg_capsule("WNS", 1, 0), aes_vault: "200".into(), amount: 200 };
         let w = vec![retrait.clone()];
-        let msg = anchor_message("WNS", 1, L2_GENESIS_ROOT, "racine_etat", 5, 1_000, &u, &t, &w);
+        let msg = anchor_message("WNS", 1, L2_GENESIS_ROOT, "racine_etat", 5, 1_000, &u, &t, &w, &[]);
         let sig = seq.sign(0, &msg, |_| false, |_| true).unwrap();
         assert!(sig.verify(&msg, &root));
-        assert!(!sig.verify(&anchor_message("WNS", 1, L2_GENESIS_ROOT, "autre_racine", 5, 1_000, &u, &t, &w), &root)); // état falsifié
-        assert!(!sig.verify(&anchor_message("AUTRE", 1, L2_GENESIS_ROOT, "racine_etat", 5, 1_000, &u, &t, &w), &root)); // rejeu sur un autre L2
-        assert!(!sig.verify(&anchor_message("WNS", 2, L2_GENESIS_ROOT, "racine_etat", 5, 1_000, &u, &t, &w), &root));  // autre maillon
-        assert!(!sig.verify(&anchor_message("WNS", 1, L2_GENESIS_ROOT, "racine_etat", 5, 9_999, &u, &t, &w), &root));  // total 1:1 falsifié
+        assert!(!sig.verify(&anchor_message("WNS", 1, L2_GENESIS_ROOT, "autre_racine", 5, 1_000, &u, &t, &w, &[]), &root)); // état falsifié
+        assert!(!sig.verify(&anchor_message("AUTRE", 1, L2_GENESIS_ROOT, "racine_etat", 5, 1_000, &u, &t, &w, &[]), &root)); // rejeu sur un autre L2
+        assert!(!sig.verify(&anchor_message("WNS", 2, L2_GENESIS_ROOT, "racine_etat", 5, 1_000, &u, &t, &w, &[]), &root));  // autre maillon
+        assert!(!sig.verify(&anchor_message("WNS", 1, L2_GENESIS_ROOT, "racine_etat", 5, 9_999, &u, &t, &w, &[]), &root));  // total 1:1 falsifié
         let mut u_faux = u.clone(); u_faux.sum = 1;
-        assert!(!sig.verify(&anchor_message("WNS", 1, L2_GENESIS_ROOT, "racine_etat", 5, 1_000, &u_faux, &t, &w), &root)); // arbre de l'argent falsifié
+        assert!(!sig.verify(&anchor_message("WNS", 1, L2_GENESIS_ROOT, "racine_etat", 5, 1_000, &u_faux, &t, &w, &[]), &root)); // arbre de l'argent falsifié
         let mut t_faux = t.clone(); t_faux.len = 7;
-        assert!(!sig.verify(&anchor_message("WNS", 1, L2_GENESIS_ROOT, "racine_etat", 5, 1_000, &u, &t_faux, &w), &root)); // trace falsifiée
+        assert!(!sig.verify(&anchor_message("WNS", 1, L2_GENESIS_ROOT, "racine_etat", 5, 1_000, &u, &t_faux, &w, &[]), &root)); // trace falsifiée
         let mut detourne = retrait.clone(); detourne.stealth_address = format!("kyberB64.{}", hex::encode([5u8; 32]));
-        assert!(!sig.verify(&anchor_message("WNS", 1, L2_GENESIS_ROOT, "racine_etat", 5, 1_000, &u, &t, &[detourne]), &root)); // retrait détourné
-        assert!(!sig.verify(&anchor_message("WNS", 1, L2_GENESIS_ROOT, "racine_etat", 5, 1_000, &u, &t, &[]), &root));         // retrait supprimé
+        assert!(!sig.verify(&anchor_message("WNS", 1, L2_GENESIS_ROOT, "racine_etat", 5, 1_000, &u, &t, &[detourne], &[]), &root)); // retrait détourné
+        assert!(!sig.verify(&anchor_message("WNS", 1, L2_GENESIS_ROOT, "racine_etat", 5, 1_000, &u, &t, &[], &[]), &root));     // retrait supprimé
+        assert!(!sig.verify(&anchor_message("WNS", 1, L2_GENESIS_ROOT, "racine_etat", 5, 1_000, &u, &t, &w, &["ab".repeat(64)]), &root)); // 4b-1 : forçage ajouté
 
         let leaf = sig.one_time_key_hex();
         let tx = Transaction {
             tx_type: TransactionType::L2Anchor { l2_name: "WNS".into(), l2_height: 1, prev_root: L2_GENESIS_ROOT.into(),
                 state_root: "racine_etat".into(), l1_height: 5, l2_total: 1_000, utxo_root: u.clone(), trace_root: t.clone(),
-                sequencer_signature: serde_json::to_string(&sig).unwrap(), unpeg: 1, steps: vec![] },
+                sequencer_signature: serde_json::to_string(&sig).unwrap(), unpeg: 1, forced: vec![], steps: vec![] },
             inputs: vec![], outputs: w, fee: 0, wots_signature: None, public_key: String::new(), owners: vec![],
         };
         assert_eq!(tx.one_time_keys(), vec![leaf]); // la feuille de l'ancrage part dans spent_key_images
@@ -668,5 +719,42 @@ mod owner_tests {
         assert!(!reveal("WNS", &r, bytes.clone()).is_valid());          // R nu : la prime serait indépensable
         assert!(!reveal("WNS", &reporter, vec![1, 2, 3]).is_valid());   // preuve illisible
         assert!(!reveal("wns", &reporter, bytes.clone()).is_valid());   // nom de L2 non canonique
+    }
+
+    #[test]
+    fn inclusion_forcee_regles_statiques() {
+        // La TX L2 censurée : R (graine 8) dépense "a" (60) et en retire 30 vers le L1, identifiant imposé pour la monnaie
+        let mut moi = wots::HyperKeys::new(&[8u8; 32], 0);
+        let addr = format!("kyberB64.{}", hex::encode(moi.root()));
+        let feuille = crate::l2tree::Leaf { output: TransactionOutput { stealth_address: addr.clone(), kyber_capsule: "a".into(), aes_vault: String::new(), amount: 60 }, next_id: String::new() };
+        let mut arbre = crate::l2tree::L2Tree::new();
+        arbre.insert(feuille.output.clone()).unwrap();
+        let mut l2 = Transaction { tx_type: TransactionType::Standard,
+            inputs: vec![TransactionInput { utxo_id: "a".into(), amount: 60, source_height: 0, owner_otp: String::new(), owner: 0 }],
+            outputs: vec![TransactionOutput { stealth_address: format!("{}{}", crate::l2trace::EXIT_PREFIX, addr), kyber_capsule: String::new(), aes_vault: String::new(), amount: 30 },
+                          TransactionOutput { stealth_address: addr.clone(), kyber_capsule: String::new(), aes_vault: String::new(), amount: 30 }],
+            fee: 0, wots_signature: None, public_key: String::new(), owners: vec![OwnerProof { root: hex::encode(moi.root()), signature: None }] };
+        l2.outputs[1].kyber_capsule = crate::l2trace::force_output_id(&l2, 1);
+        let m = l2.hash_data();
+        l2.owners[0].signature = Some(moi.sign(0, &m, |_| false, |_| true).unwrap());
+        let preuve = arbre.prove_member("a").unwrap();
+
+        let force = |l2: &Transaction, proofs: Vec<(crate::l2tree::Leaf, crate::l2tree::Path)>| paid(
+            TransactionType::L2ForceTx { l2_name: "WNS".into(), l2_height: 1, tx: bincode::serialize(l2).unwrap(), proofs },
+            vec![TransactionOutput { stealth_address: addr.clone(), kyber_capsule: "monnaie".into(), aes_vault: String::new(), amount: 4 }], 1);
+        let ok = force(&l2, vec![preuve.clone()]);
+        assert!(ok.is_valid());
+        assert_eq!(ok.l2_force_id(), Some(("WNS".to_string(), hex::encode(l2.hash_data()))));
+        assert!(ok.one_time_keys().contains(&format!("L2FORCE_WNS_{}", hex::encode(l2.hash_data()))));
+
+        assert!(!force(&l2, vec![]).is_valid());                                                 // preuve manquante
+        let mut gonflee = preuve.clone(); gonflee.0.output.amount = 61;
+        assert!(!force(&l2, vec![gonflee]).is_valid());                                          // autre montant
+        let mut autre = preuve.clone(); autre.0.output.stealth_address = format!("kyberB64.{}", hex::encode([3u8; 32]));
+        assert!(!force(&l2, vec![autre]).is_valid());                                            // pas à moi
+        let mut libre = l2.clone(); libre.outputs[1].kyber_capsule = "libre".into();
+        let m = libre.hash_data();
+        libre.owners[0].signature = Some(moi.sign(1, &m, |_| false, |_| true).unwrap());
+        assert!(!force(&libre, vec![preuve.clone()]).is_valid());                                // identifiant non imposé : pas forçable
     }
 }

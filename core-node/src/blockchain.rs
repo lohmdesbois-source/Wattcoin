@@ -16,6 +16,12 @@ pub const UNPEG_DELAY_BLOCKS: u64 = 10; // 720 Prod (1 jour) : fenêtre de conte
 pub const MAX_TRACE_STEPS: u64 = 1 << 20; // étapes max dans un ancrage (borne la longueur des chemins de contestation)
 pub const L2_FREEZE_BLOCKS: u64 = 30; // 5 040 Prod (7 jours) : sans ancrage valide pendant ce délai, le L2 est gelé à jamais (> UNPEG_DELAY_BLOCKS)
 pub const L2_DATA_RETENTION_BLOCKS: u64 = 2 * UNPEG_DELAY_BLOCKS; // 1 440 en prod (2 jours) : au-delà, les étapes des ancrages sont élaguées
+pub const FORCE_DELAY_BLOCKS: u64 = 15; // 720 Prod (1 jour) : délai du séquenceur pour satisfaire une inclusion forcée, sinon le L2 gèle
+pub const MAX_FORCES_PER_BLOCK: usize = 64; // inclusions forcées par L2 et par bloc (un ancrage en liste au plus MAX_FORCED_PER_ANCHOR)
+// 4b-2 : UNPEG ≤ FORCE_DELAY : un ancrage de référence annulé l'est AVANT l'échéance de ses forçages (jamais de gel puis dégel) ;
+//        FORCE_DELAY < L2_FREEZE : le séquenceur ne peut pas attendre le gel ordinaire pour échapper à un forçage.
+const _: () = assert!(UNPEG_DELAY_BLOCKS <= FORCE_DELAY_BLOCKS && FORCE_DELAY_BLOCKS < L2_FREEZE_BLOCKS);
+const _: () = assert!(MAX_FORCES_PER_BLOCK <= crate::transaction::MAX_FORCED_PER_ANCHOR);
 const EXPECTED_BLOCK_TIME: u64 = 120;    // 2 mins (120 s)
 const INITIAL_REWARD: u64 = 15 * FLAME; // 15 Watts
 const TAIL_EMISSION: u64 = 600_000_000; // 0.6 Watts
@@ -51,6 +57,15 @@ pub fn initial_target() -> BigUint {
 /// Travail d'UN bloc miné sous cette cible (même mesure que calculate_total_work)
 pub fn block_work(target: &BigUint) -> BigUint {
     BigUint::from_bytes_be(&[0xFF; 32]) / target
+}
+
+/// 4a-3b : méta de l'état L2 tenu par le nœud : dernier ancrage définitif appliqué, son bloc, et l'état est-il sûr ?
+/// ok = false : à récupérer (étapes manquées, arrêt brutal, réorganisation profonde) ; jamais de preuve tirée d'un état douteux.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct L2StateMeta {
+    pub l2_height: u64,
+    pub block_hash: String,
+    pub ok: bool,
 }
 
 /// 3c-4b-2 : une entrée de l'index des en-têtes (arbre sled "headers", clé = hash) :
@@ -312,10 +327,10 @@ impl Blockchain {
 			for tx in &b.transactions {
 				match &tx.tx_type {
 					TransactionType::L2Stake { l2_name: n, sequencer_pubkey } if n == l2_name => roots.push(sequencer_pubkey.clone()),
-					TransactionType::L2Anchor { l2_name: n, l2_height: h, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, sequencer_signature, unpeg, .. }
+					TransactionType::L2Anchor { l2_name: n, l2_height: h, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, sequencer_signature, unpeg, forced, .. }
 						if n == l2_name && *h == l2_height => {
 						let withdrawals = &tx.outputs[..(*unpeg as usize).min(tx.outputs.len())];
-						let msg = crate::transaction::anchor_message(n, *h, prev_root, state_root, *l1_height, *l2_total, utxo_root, trace_root, withdrawals);
+						let msg = crate::transaction::anchor_message(n, *h, prev_root, state_root, *l1_height, *l2_total, utxo_root, trace_root, withdrawals, forced);
 						found = Some((msg, sequencer_signature.clone()));
 					}
 					_ => {}
@@ -333,10 +348,10 @@ impl Blockchain {
 		for i in 0..=self.current_height {
 			let Some(b) = self.get_block_by_height(i) else { continue };
 			for tx in &b.transactions {
-				if let TransactionType::L2Anchor { l2_name: n, l2_height, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, sequencer_signature, unpeg, .. } = &tx.tx_type {
+				if let TransactionType::L2Anchor { l2_name: n, l2_height, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, sequencer_signature, unpeg, forced, .. } = &tx.tx_type {
 					if n != l2_name { continue; }
 					let withdrawals = &tx.outputs[..(*unpeg as usize).min(tx.outputs.len())];
-					let msg = crate::transaction::anchor_message(n, *l2_height, prev_root, state_root, *l1_height, *l2_total, utxo_root, trace_root, withdrawals);
+					let msg = crate::transaction::anchor_message(n, *l2_height, prev_root, state_root, *l1_height, *l2_total, utxo_root, trace_root, withdrawals, forced);
 					let signed = serde_json::from_str::<wots::HyperSignature>(sequencer_signature).map_or(false, |sig| sig.verify(&msg, root));
 					if signed { last = Some(i); }
 				}
@@ -535,7 +550,95 @@ impl Blockchain {
 				}
 			}
 		}
-		last_anchor.or(first_deposit).map_or(false, |since| next_height >= since + L2_FREEZE_BLOCKS)
+		let silent = last_anchor.or(first_deposit).map_or(false, |since| next_height >= since + L2_FREEZE_BLOCKS);
+		// 4b-2 : une inclusion forcée gravée au bloc f doit être satisfaite par un ancrage valide d'un bloc ≤ f + FORCE_DELAY_BLOCKS
+		silent || self.pending_forces(l2_name).iter().any(|(at, _, _)| next_height > at + FORCE_DELAY_BLOCKS)
+	}
+
+	// 4b-2 : les inclusions forcées d'un L2 encore EN ATTENTE : gravées, leur ancrage de référence non annulé (sinon leurs
+	// preuves visaient un faux état : le forçage tombe), et listées par AUCUN ancrage valide.
+	// (bloc du forçage, hash hex de la TX L2 forcée, identifiants de ses entrées)
+	pub fn pending_forces(&self, l2_name: &str) -> Vec<(u64, String, Vec<String>)> {
+		let voided = self.voided_anchors(l2_name);
+		let (mut forces, mut satisfied) = (Vec::new(), HashSet::new());
+		for i in 0..=self.current_height {
+			let Some(b) = self.get_block_by_height(i) else { continue };
+			for tx in &b.transactions {
+				match &tx.tx_type {
+					TransactionType::L2Anchor { l2_name: n, l2_height, forced, .. } if n == l2_name && !voided.contains(l2_height) => {
+						satisfied.extend(forced.iter().cloned());
+					}
+					TransactionType::L2ForceTx { l2_name: n, l2_height, tx: inner, .. } if n == l2_name && !voided.contains(l2_height) => {
+						if let Ok(t) = bincode::deserialize::<Transaction>(inner) {
+							forces.push((i, hex::encode(t.hash_data()), t.inputs.iter().map(|x| x.utxo_id.clone()).collect()));
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+		forces.retain(|(_, h, _)| !satisfied.contains(h));
+		forces
+	}
+
+	// 4b-2 : règle INCLUSION FORCÉE unique (validate, prepare, la mempool et la purge). Recevable seulement si :
+	//   - le L2 n'est pas gelé (gelé : ses fonds sortent par la sortie de secours)
+	//   - aucun ancrage de ce L2 dans le même bloc, et au plus MAX_FORCES_PER_BLOCK forçages de ce L2 par bloc
+	//   - 4b-3a : chaque entrée est prouvée dans l'utxo_root d'un ancrage VALIDE #l2_height (le wallet vise le dernier ancrage
+	//     DÉFINITIF : stable, un séquenceur qui ancre à chaque bloc ne rend plus ses preuves caduques), et AUCUN ancrage valide
+	//     postérieur ne l'a dépensée (lu dans leurs étapes publiées) : l'argent existe ENCORE (montant et propriétaire : is_valid).
+	//     Le séquenceur peut donc TOUJOURS l'inclure (identifiants imposés FORCE_…).
+	// Une seule fois par TX L2 : le marqueur L2FORCE_ passe par one_time_keys (spent_key_images, bloc, mempool).
+	// `l2_in_block` : le même ensemble que check_anchor_tx / check_unstake_tx (un forçage y entre sous "FORCE:<L2>:<n>").
+	pub fn check_force_tx(&self, tx: &Transaction, next_height: u64, l2_in_block: &mut HashSet<String>) -> Result<(), String> {
+		self.check_force(tx, next_height, l2_in_block, true)
+	}
+
+	// `with_data = false` : UNIQUEMENT pour un forçage enterré sous L2_DATA_RETENTION_BLOCKS blocs de preuve de travail déjà
+	// vérifiée (synchronisation d'un vieux bloc) : les étapes des ancrages postérieurs à #l2_height sont élaguées, le réseau a jugé.
+	fn check_force(&self, tx: &Transaction, next_height: u64, l2_in_block: &mut HashSet<String>, with_data: bool) -> Result<(), String> {
+		let TransactionType::L2ForceTx { l2_name, l2_height, proofs, .. } = &tx.tx_type else { return Ok(()) };
+		if self.l2_frozen(l2_name, next_height) {
+			return Err(format!("❌ INCLUSION FORCÉE : '{}' est gelé : ses fonds sortent par la sortie de secours.", l2_name));
+		}
+		if l2_in_block.contains(l2_name) {
+			return Err(format!("❌ INCLUSION FORCÉE : '{}' est déjà ancré (ou unstaké) dans ce bloc : au bloc suivant.", l2_name));
+		}
+		let n = (0..MAX_FORCES_PER_BLOCK).take_while(|i| l2_in_block.contains(&format!("FORCE:{}:{}", l2_name, i))).count();
+		if n >= MAX_FORCES_PER_BLOCK {
+			return Err(format!("❌ INCLUSION FORCÉE : déjà {} forçages de '{}' dans ce bloc : au bloc suivant.", MAX_FORCES_PER_BLOCK, l2_name));
+		}
+		// L'ancrage visé (valide), et les entrées dépensées par les ancrages valides qui l'ont suivi
+		let voided = self.voided_anchors(l2_name);
+		let (mut root, mut spent_after) = (None, HashSet::new());
+		for i in 0..=self.current_height {
+			let Some(b) = self.get_block_by_height(i) else { continue };
+			for t in &b.transactions {
+				let TransactionType::L2Anchor { l2_name: n, l2_height: h, utxo_root, trace_root, steps, .. } = &t.tx_type else { continue };
+				if n != l2_name || voided.contains(h) { continue; }
+				if h == l2_height { root = Some(utxo_root.clone()); }
+				if *h <= *l2_height || !with_data { continue; }
+				let elague = || format!("❌ INCLUSION FORCÉE : les étapes de '{}' #{} sont élaguées : visez un ancrage plus récent.", l2_name, h);
+				let published: Vec<crate::l2trace::Step> = if trace_root.len == 0 { Vec::new() } else {
+					bincode::deserialize(steps).map_err(|_| elague())?
+				};
+				if published.len() as u64 != trace_root.len { return Err(elague()); }
+				for s in &published {
+					if let crate::l2trace::StepKind::Tx(st) = &s.kind { spent_after.extend(st.inputs.iter().map(|x| x.utxo_id.clone())); }
+				}
+			}
+		}
+		let root = root.ok_or_else(|| format!("❌ INCLUSION FORCÉE : aucun ancrage valide '{}' #{}.", l2_name, l2_height))?;
+		for (leaf, path) in proofs {
+			if !crate::l2tree::verify_member(&root, leaf, path) {
+				return Err(format!("❌ INCLUSION FORCÉE : l'entrée {} n'est pas dans l'état de '{}' #{}.", leaf.id(), l2_name, l2_height));
+			}
+			if spent_after.contains(leaf.id()) {
+				return Err(format!("❌ INCLUSION FORCÉE : l'entrée {} a déjà été dépensée par un ancrage postérieur à '{}' #{}.", leaf.id(), l2_name, l2_height));
+			}
+		}
+		l2_in_block.insert(format!("FORCE:{}:{}", l2_name, n)); // seulement si tout est OK
+		Ok(())
 	}
 
 	// 4a-1 : règle DÉPÔT unique (validate, prepare, la mempool et la purge) : jamais de dépôt vers un L2 gelé
@@ -666,7 +769,7 @@ impl Blockchain {
 	// `with_data = false` : UNIQUEMENT pour un ancrage enterré sous L2_DATA_RETENTION_BLOCKS blocs de preuve de travail déjà
 	// vérifiée, arrivé élagué (synchronisation d'un vieux bloc) : sa fenêtre de contestation est close depuis longtemps.
 	fn check_anchor(&self, tx: &Transaction, anchored_in_block: &mut HashSet<String>, with_data: bool) -> Result<(), String> {
-		let TransactionType::L2Anchor { l2_name, l2_height, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, sequencer_signature, unpeg, steps } = &tx.tx_type else {
+		let TransactionType::L2Anchor { l2_name, l2_height, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, sequencer_signature, unpeg, forced, steps } = &tx.tx_type else {
 			return Ok(());
 		};
 
@@ -678,6 +781,11 @@ impl Blockchain {
 		// 1. Un seul ancrage par L2 et par bloc
 		if anchored_in_block.contains(l2_name) {
 			return Err(format!("❌ ANCRAGE : un seul ancrage de '{}' par bloc.", l2_name));
+		}
+
+		// 1 bis. (4b-2) Jamais un ancrage et une inclusion forcée du même L2 dans le même bloc : le forçage vise le DERNIER ancrage
+		if anchored_in_block.contains(&format!("FORCE:{}:0", l2_name)) {
+			return Err(format!("❌ ANCRAGE : '{}' a une inclusion forcée dans ce bloc : l'ancrage passe au bloc suivant.", l2_name));
 		}
 
 		// 2. Ancrages chaînés : il prolonge EXACTEMENT le dernier ancrage VALIDE (ni fourche, ni rejeu),
@@ -735,7 +843,7 @@ impl Blockchain {
 			.ok_or("❌ FRAUDE VRF : le séquenceur élu n'a pas de racine hypertree valide.")?;
 		let sig: wots::HyperSignature = serde_json::from_str(sequencer_signature)
 			.map_err(|_| format!("❌ Signature hypertree illisible pour la L2 '{}'", l2_name))?;
-		let msg = crate::transaction::anchor_message(l2_name, *l2_height, prev_root, state_root, *l1_height, *l2_total, utxo_root, trace_root, withdrawals);
+		let msg = crate::transaction::anchor_message(l2_name, *l2_height, prev_root, state_root, *l1_height, *l2_total, utxo_root, trace_root, withdrawals, forced);
 		if !sig.verify(&msg, &root) {
 			return Err("❌ FRAUDE VRF : l'ancrage n'est pas signé par le séquenceur élu.".into());
 		}
@@ -774,6 +882,19 @@ impl Blockchain {
 		};
 		crate::l2fraud::check_structure(&view, &published, &|k| deposits.get(k as usize).cloned())
 			.map_err(|r| format!("❌ ANCRAGE '{}' #{} : trace incohérente ({}).", l2_name, l2_height, r))?;
+
+		// 9. (4b-2) Inclusions forcées : `forced` est EXACTEMENT l'ensemble des forçages en attente dont une étape publiée dépense
+		//    au moins une entrée (la TX forcée elle-même, ou une dépense du propriétaire qui la rend caduque). Ni oubli, ni invention.
+		let spent: HashSet<&str> = published.iter()
+			.filter_map(|s| match &s.kind { crate::l2trace::StepKind::Tx(t) => Some(t), _ => None })
+			.flat_map(|t| t.inputs.iter().map(|i| i.utxo_id.as_str())).collect();
+		let due: HashSet<String> = self.pending_forces(l2_name).into_iter()
+			.filter(|(_, _, ins)| ins.iter().any(|id| spent.contains(id.as_str()))).map(|(_, h, _)| h).collect();
+		let listed: HashSet<String> = forced.iter().cloned().collect();
+		if listed != due {
+			return Err(format!("❌ ANCRAGE '{}' #{} : inclusions forcées déclarées ≠ celles que ses étapes satisfont ({} déclarée(s), {} attendue(s)).",
+				l2_name, l2_height, listed.len(), due.len()));
+		}
 
 		anchored_in_block.insert(l2_name.clone()); // seulement si tout est OK
 		Ok(())
@@ -898,6 +1019,7 @@ impl Blockchain {
         self.prune_l2_data(block.header.index); // 3c-3 : le bloc qui sort de la rétention perd ses étapes
         self.index_header(&block.header);       // 3c-4b-2 : son en-tête entre dans l'index (avec le travail cumulé)
         self.set_hash_at(block.header.index, &block.header.hash); // 3c-4b-3a : hauteur → hash de la chaîne active
+        self.advance_l2_states(block.header.index);               // 4a-3b : les ancrages devenus définitifs entrent dans l'état
         self.db.flush().map_err(|e| WattError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?;
         
         self.current_height = block.header.index;
@@ -1244,6 +1366,139 @@ impl Blockchain {
 	
     // 3c-3 : ÉLAGAGE des données L2. Le bloc qui passe sous L2_DATA_RETENTION_BLOCKS perd les étapes de ses ancrages :
     // sa fenêtre de contestation est close depuis longtemps. Les étapes sont hors du hash : tx_root et hash du bloc ne bougent pas.
+    // ==========================================
+    // 4a-3b : L'ÉTAT FINAL DES L2, TENU PAR LE NŒUD (arbre sled "l2state_<nom>", une seule définition : l2tree)
+    // Quand la fenêtre de contestation d'un ancrage se ferme, ses étapes publiées (encore là : rétention = 2 × fenêtre)
+    // sont rejouées sur l'état, qui doit retomber EXACTEMENT sur son utxo_root. Sinon (étapes élaguées, état manqué,
+    // arrêt brutal en pleine écriture, réorganisation profonde) l'état est marqué « à récupérer » : jamais de faux état.
+    // ==========================================
+
+    /// L'état L2 du nœud et sa méta (None : ce L2 n'a encore aucun ancrage définitif ici)
+    pub fn l2_state(&self, l2_name: &str) -> Option<(L2StateMeta, crate::l2tree::L2Tree<crate::l2tree::SledStore>)> {
+        let meta = self.l2_state_meta(l2_name)?;
+        let store = crate::l2tree::SledStore(self.db.open_tree(format!("l2state_{}", l2_name)).ok()?);
+        // 4a-3d : magasin vierge = état en reconstruction : une lecture n'y écrit JAMAIS (with_store y poserait la sentinelle)
+        if crate::l2tree::TreeStore::next_index(&store) == 0 { return None; }
+        Some((meta, crate::l2tree::L2Tree::with_store(store).ok()?))
+    }
+
+    fn l2_state_meta(&self, l2_name: &str) -> Option<L2StateMeta> {
+        let v = self.db.open_tree("l2state_meta").ok()?.get(l2_name.as_bytes()).ok()??;
+        bincode::deserialize(&v).ok()
+    }
+
+    fn save_l2_state_meta(&self, l2_name: &str, meta: &L2StateMeta) -> Result<(), String> {
+        let v = bincode::serialize(meta).map_err(|e| e.to_string())?;
+        self.db.open_tree("l2state_meta").map_err(|e| e.to_string())?.insert(l2_name.as_bytes(), v).map_err(|e| e.to_string())?;
+        self.db.flush().map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Le bloc `tip` vient d'entrer : les ancrages du bloc tip + 1 − UNPEG_DELAY_BLOCKS ne sont plus contestables
+    fn advance_l2_states(&self, tip: u64) {
+        let Some(at) = (tip + 1).checked_sub(UNPEG_DELAY_BLOCKS).filter(|h| *h >= 1) else { return };
+        let Some(b) = self.get_block_by_height(at) else { return };
+        if !b.transactions.iter().any(|t| matches!(t.tx_type, TransactionType::L2Anchor { .. })) { return; }
+        let voided = self.voided();
+        for tx in &b.transactions {
+            let TransactionType::L2Anchor { l2_name, l2_height, utxo_root, trace_root, steps, .. } = &tx.tx_type else { continue };
+            if voided.contains_key(&(l2_name.clone(), *l2_height)) { continue; }
+            match self.apply_final_anchor(l2_name, *l2_height, &b.header.hash, utxo_root, trace_root, steps) {
+                Ok(true) => println!("🗃️ [L2 ÉTAT] '{}' #{} définitif : état du nœud à jour ({} Flames).", l2_name, l2_height, utxo_root.sum),
+                Ok(false) => {}
+                Err(e) => println!("⚠️ [L2 ÉTAT] '{}' #{} : état à récupérer auprès des pairs ({}).", l2_name, l2_height, e),
+            }
+        }
+    }
+
+    /// Ok(true) : appliqué ; Ok(false) : déjà appliqué (bloc rejoué) ; Err : état marqué à récupérer
+    fn apply_final_anchor(&self, l2_name: &str, l2_height: u64, block_hash: &str, utxo_root: &crate::l2tree::TreeRoot,
+                          trace_root: &crate::l2trace::TraceRoot, steps: &[u8]) -> Result<bool, String> {
+        let bad = |why: &str| -> Result<bool, String> {
+            let _ = self.save_l2_state_meta(l2_name, &L2StateMeta { l2_height, block_hash: block_hash.to_string(), ok: false });
+            Err(why.to_string())
+        };
+        if let Some(m) = self.l2_state_meta(l2_name) {
+            if m.ok && m.l2_height == l2_height && m.block_hash == block_hash { return Ok(false); }
+            if !m.ok { return Err("état déjà marqué à récupérer".into()); }
+            if m.l2_height >= l2_height { return bad("un ancrage définitif a été remplacé (réorganisation profonde)"); }
+        }
+        // En cours : un arrêt brutal pendant l'écriture laisse ok = false
+        self.save_l2_state_meta(l2_name, &L2StateMeta { l2_height, block_hash: block_hash.to_string(), ok: false })?;
+        let Ok(store) = self.db.open_tree(format!("l2state_{}", l2_name)) else { return bad("arbre sled inaccessible") };
+        let mut tree = match crate::l2tree::L2Tree::with_store(crate::l2tree::SledStore(store)) { Ok(t) => t, Err(e) => return bad(&e) };
+        let published: Vec<crate::l2trace::Step> = if trace_root.len == 0 { Vec::new() } else {
+            match bincode::deserialize(steps) { Ok(s) => s, Err(_) => return bad("étapes élaguées ou illisibles") }
+        };
+        if published.len() as u64 != trace_root.len { return bad("étapes élaguées ou incomplètes"); }
+        if let Err(e) = crate::l2trace::replay(&mut tree, &published) { return bad(&e); }
+        if tree.root() != *utxo_root { return bad("racine rejouée ≠ utxo_root ancré"); }
+        self.save_l2_state_meta(l2_name, &L2StateMeta { l2_height, block_hash: block_hash.to_string(), ok: true })?;
+        Ok(true)
+    }
+
+    // ==========================================
+    // 4a-3d : RÉCUPÉRATION D'UN ÉTAT L2 AUPRÈS D'UN PAIR. Le pair ne fait que fournir les cases : l'état n'est adopté
+    // que si la racine reconstruite égale l'utxo_root de NOTRE dernier ancrage définitif (le consensus juge, jamais le pair).
+    // ==========================================
+
+    /// Dernier ancrage DÉFINITIF (fenêtre close, non annulé) d'un L2 : (l2_height, hash du bloc, utxo_root).
+    /// Même borne que advance_l2_states : le bloc `at` est définitif dès que la tête atteint at + UNPEG_DELAY_BLOCKS − 1.
+    fn final_anchor(&self, l2_name: &str) -> Option<(u64, String, crate::l2tree::TreeRoot)> {
+        let top = (self.current_height + 1).checked_sub(UNPEG_DELAY_BLOCKS)?;
+        let voided = self.voided_anchors(l2_name);
+        for i in (1..=top).rev() {
+            let Some(b) = self.get_block_by_height(i) else { continue };
+            for tx in b.transactions.iter().rev() {
+                if let TransactionType::L2Anchor { l2_name: n, l2_height, utxo_root, .. } = &tx.tx_type {
+                    if n == l2_name && !voided.contains(l2_height) { return Some((*l2_height, b.header.hash.clone(), utxo_root.clone())); }
+                }
+            }
+        }
+        None
+    }
+
+    /// Un état L2 marqué « à récupérer », et l'ancrage définitif qu'il doit rejoindre : (nom, l2_height, hash du bloc, utxo_root)
+    pub fn l2_state_to_recover(&self) -> Option<(String, u64, String, crate::l2tree::TreeRoot)> {
+        let metas = self.db.open_tree("l2state_meta").ok()?;
+        for (k, v) in metas.iter().flatten() {
+            let Ok(meta) = bincode::deserialize::<L2StateMeta>(&v) else { continue };
+            if meta.ok { continue; }
+            let name = String::from_utf8_lossy(&k).to_string();
+            if let Some((h, hash, root)) = self.final_anchor(&name) { return Some((name, h, hash, root)); }
+        }
+        None
+    }
+
+    /// Répondeur : les cases de NOTRE état, seulement s'il est sûr ET exactement celui demandé (même ancrage, même bloc).
+    /// (next_index, cases) ; next_index = 0 : « je n'ai pas cet état ». Lot vide : plus aucune case après `from`.
+    pub fn l2_state_batch(&self, l2_name: &str, l2_height: u64, block_hash: &str, from: u64, max_bytes: usize) -> (u64, Vec<(u64, crate::l2tree::Leaf)>) {
+        match self.l2_state(l2_name) {
+            Some((m, etat)) if m.ok && m.l2_height == l2_height && m.block_hash == block_hash => (etat.root().next_index, etat.leaves_from(from, max_bytes)),
+            _ => (0, Vec::new()),
+        }
+    }
+
+    /// Ouvre la reconstruction : l'arbre de cet état (déjà marqué à récupérer, donc plus sûr) est VIDÉ puis rempli par lots
+    pub fn begin_l2_state_rebuild(&self, l2_name: &str, next_index: u64) -> Result<crate::l2tree::Rebuild<crate::l2tree::SledStore>, String> {
+        if self.l2_state_meta(l2_name).map_or(true, |m| m.ok) { return Err("cet état n'est pas à récupérer".into()); }
+        let t = self.db.open_tree(format!("l2state_{}", l2_name)).map_err(|e| e.to_string())?;
+        t.clear().map_err(|e| e.to_string())?;
+        crate::l2tree::Rebuild::new(crate::l2tree::SledStore(t), next_index)
+    }
+
+    /// Termine. Ok(true) : adopté (racine = NOTRE utxo_root définitif) ; Ok(false) : notre chaîne a bougé, abandon sans faute du pair ;
+    /// Err : racine fausse, le pair a menti. Sauf adoption, l'arbre est vidé (la méta reste « à récupérer »).
+    pub fn finish_l2_state_rebuild(&self, l2_name: &str, l2_height: u64, block_hash: &str,
+                                   rebuild: crate::l2tree::Rebuild<crate::l2tree::SledStore>) -> Result<bool, String> {
+        let clear = || { if let Ok(t) = self.db.open_tree(format!("l2state_{}", l2_name)) { let _ = t.clear(); } };
+        let Some((h, hash, root)) = self.final_anchor(l2_name) else { clear(); return Ok(false) };
+        if h != l2_height || hash != block_hash || self.l2_state_meta(l2_name).map_or(true, |m| m.ok) { clear(); return Ok(false); }
+        let tree = match rebuild.finish() { Ok(t) => t, Err(e) => { clear(); return Err(e); } };
+        if tree.root() != root { clear(); return Err("racine reconstruite ≠ notre utxo_root définitif".into()); }
+        self.save_l2_state_meta(l2_name, &L2StateMeta { l2_height, block_hash: block_hash.to_string(), ok: true })?;
+        Ok(true)
+    }
+
     fn prune_l2_data(&self, tip: u64) {
         let Some(h) = tip.checked_sub(L2_DATA_RETENTION_BLOCKS) else { return };
         let Some(mut old) = self.get_block_by_height(h) else { return };
@@ -1575,6 +1830,12 @@ impl Blockchain {
 
 				// Sortie de secours L2 (4a-2) - Même règle que le validateur (fonction unique)
 				if let Err(e) = self.check_exit_tx(tx, current_height) {
+					println!("⛔ Rejet {}", e);
+					continue;
+				}
+
+				// Inclusion forcée L2 (4b-2) - Même règle que le validateur (fonction unique)
+				if let Err(e) = self.check_force_tx(tx, current_height, &mut block_anchored) {
 					println!("⛔ Rejet {}", e);
 					continue;
 				}
@@ -2252,6 +2513,10 @@ impl Blockchain {
                 let buried = current_height + L2_DATA_RETENTION_BLOCKS <= branch_tip;
                 self.check_anchor(tx, &mut block_anchored, !(buried && tx.l2_data_len() == 0))?;
                 println!("🔗 [INTEROPÉRABILITÉ] État '{}' #{} ancré par le Séquenceur VRF légitime ! (Root: {}, 1:1 = {} Flames)", l2_name, l2_height, state_root, l2_total);
+                // 4b-2 : les inclusions forcées que cet ancrage satisfait
+                if let TransactionType::L2Anchor { forced, .. } = &tx.tx_type {
+                    if !forced.is_empty() { println!("📣 [INCLUSION FORCÉE] '{}' #{} satisfait {} inclusion(s) forcée(s).", l2_name, l2_height, forced.len()); }
+                }
             }
 
             if let TransactionType::L2Challenge { l2_name, l2_height, .. } = &tx.tx_type {
@@ -2263,6 +2528,13 @@ impl Blockchain {
             if let TransactionType::L2Exit { l2_name, .. } = &tx.tx_type {
                 self.check_exit_tx(tx, current_height)?;
                 println!("🚪 [SORTIE DE SECOURS] '{}' gelé : {} Flames rendus sur le L1.", l2_name, tx.outputs.first().map_or(0, |o| o.amount));
+            }
+
+            // 4b-2 : même règle que prepare_block_template (fonction unique)
+            if let TransactionType::L2ForceTx { l2_name, .. } = &tx.tx_type {
+                let buried = current_height + L2_DATA_RETENTION_BLOCKS <= branch_tip; // 4b-3a : même exemption que les ancrages
+                self.check_force(tx, current_height, &mut block_anchored, !buried)?;
+                println!("📣 [INCLUSION FORCÉE] '{}' : une transaction L2 est gravée sur le L1, le séquenceur a {} blocs pour l'inclure.", l2_name, FORCE_DELAY_BLOCKS);
             }
 
 			total_block_fees += tx.fee;
@@ -2625,12 +2897,18 @@ mod l2_tests {
 
     fn anchor(keys: &mut wots::HyperKeys, leaf: u64, l2_height: u64, prev_root: &str, state_root: &str, l1_height: u64, l2_total: u64,
               utxo_root: &TreeRoot, trace_root: &TraceRoot, withdrawals: Vec<TransactionOutput>) -> Transaction {
-        let msg = crate::transaction::anchor_message("WNS", l2_height, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, &withdrawals);
+        anchor_f(keys, leaf, l2_height, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, withdrawals, vec![])
+    }
+
+    /// 4b-2 : le même ancrage, qui déclare (et signe) les inclusions forcées qu'il satisfait
+    fn anchor_f(keys: &mut wots::HyperKeys, leaf: u64, l2_height: u64, prev_root: &str, state_root: &str, l1_height: u64, l2_total: u64,
+                utxo_root: &TreeRoot, trace_root: &TraceRoot, withdrawals: Vec<TransactionOutput>, forced: Vec<String>) -> Transaction {
+        let msg = crate::transaction::anchor_message("WNS", l2_height, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, &withdrawals, &forced);
         let sig = keys.sign(leaf, &msg, |_| false, |_| true).unwrap();
         let unpeg = withdrawals.len() as u16;
         tx(TransactionType::L2Anchor { l2_name: "WNS".into(), l2_height, prev_root: prev_root.into(), state_root: state_root.into(),
             l1_height, l2_total, utxo_root: utxo_root.clone(), trace_root: trace_root.clone(),
-            sequencer_signature: serde_json::to_string(&sig).unwrap(), unpeg,
+            sequencer_signature: serde_json::to_string(&sig).unwrap(), unpeg, forced,
             steps: bincode::serialize(&Vec::<Step>::new()).unwrap() }, vec![], withdrawals) // trace vide publiée
     }
 
@@ -3754,6 +4032,221 @@ mod l2_tests {
         // Payée : la réserve baisse de la sortie ET des frais
         chain.push_block(&block(next, vec![a])).unwrap();
         assert_eq!(chain.bridge_reserve("WNS", chain.current_height), 57_000);
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn le_noeud_tient_l_etat_final_du_l2() {
+        let path = std::env::temp_dir().join(format!("wattcoin_etat_l2_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let mut user = wots::HyperKeys::new(&[5u8; 32], 0);
+        let addr = format!("kyberB64.{}", hex::encode(user.root()));
+        let sortie = |id: &str, montant: u64| TransactionOutput { stealth_address: addr.clone(), kyber_capsule: id.into(), aes_vault: String::new(), amount: montant };
+
+        // Maillon 1 (bloc 2) : un dépôt de 100, puis un paiement signé qui le dépense en "a" (60) + "b" (40)
+        let mut tree = L2Tree::new();
+        let mut b = TraceBuilder::new(&mut tree, 0);
+        b.deposit(sortie(&deposit_id("WNS", 0), 100)).unwrap();
+        let mut t = tx(TransactionType::Standard,
+            vec![TransactionInput { utxo_id: deposit_id("WNS", 0), amount: 100, source_height: 0, owner_otp: String::new(), owner: 0 }],
+            vec![sortie("a", 60), sortie("b", 40)]);
+        t.owners = vec![crate::transaction::OwnerProof { root: hex::encode(user.root()), signature: None }];
+        let m = t.hash_data();
+        t.owners[0].signature = Some(user.sign(0, &m, |_| false, |_| true).unwrap());
+        b.tx(t).unwrap();
+        let (u1, t1, steps1) = (b.steps.last().unwrap().root_after.clone(), trace_root(&b.steps), b.steps.clone());
+        drop(b);
+        let mut seq = wots::HyperKeys::new(&[9u8; 32], 0);
+        let a1 = publish(anchor(&mut seq, 0, 1, crate::transaction::L2_GENESIS_ROOT, "e1", 1, 100, &u1, &t1, vec![]), &steps1);
+        chain.push_block(&block(1, vec![])).unwrap();
+        chain.push_block(&block(2, vec![a1])).unwrap();
+
+        // Tant que l'ancrage est contestable, le nœud n'y touche pas
+        for i in 3..=UNPEG_DELAY_BLOCKS { chain.push_block(&block(i, vec![])).unwrap(); }
+        assert!(chain.l2_state("WNS").is_none());
+
+        // Fenêtre close : les étapes sont rejouées, l'état retombe sur utxo_root et prouve chaque sortie
+        chain.push_block(&block(UNPEG_DELAY_BLOCKS + 1, vec![])).unwrap();
+        let (meta, etat) = chain.l2_state("WNS").unwrap();
+        assert_eq!(meta, L2StateMeta { l2_height: 1, block_hash: "h2".into(), ok: true });
+        assert_eq!(etat.root(), u1);
+        let (feuille, chemin) = etat.prove_member("a").unwrap();
+        assert!(crate::l2tree::verify_member(&u1, &feuille, &chemin));
+        assert!(etat.get(&deposit_id("WNS", 0)).is_none()); // le dépôt a été dépensé
+
+        // Un bloc rejoué (réorganisation courte) ne réapplique rien
+        chain.push_block(&block(UNPEG_DELAY_BLOCKS + 1, vec![])).unwrap();
+        assert_eq!(chain.l2_state("WNS").unwrap().0.ok, true);
+
+        // Maillon 2 arrivé ÉLAGUÉ (étapes absentes) : à sa fin de fenêtre, l'état est marqué à récupérer
+        let mut autre = L2Tree::new();
+        autre.insert(sortie("x", 100)).unwrap();
+        let a2 = anchor(&mut seq, 1, 2, "e1", "e2", 1, 100, &autre.root(), &t1, vec![]);
+        let h2 = UNPEG_DELAY_BLOCKS + 2;
+        chain.push_block(&block(h2, vec![a2])).unwrap();
+        for i in (h2 + 1)..=(h2 + UNPEG_DELAY_BLOCKS - 1) { chain.push_block(&block(i, vec![])).unwrap(); }
+        assert_eq!(chain.l2_state("WNS").unwrap().0, L2StateMeta { l2_height: 2, block_hash: format!("h{}", h2), ok: false });
+        assert_eq!(chain.l2_state("WNS").unwrap().1.root(), u1); // l'état reste celui du maillon 1, jamais un faux
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn l_etat_se_recupere_aupres_d_un_pair() {
+        let chemin = |qui: &str| std::env::temp_dir().join(format!("wattcoin_recup_l2_{}_{}", qui, std::process::id()));
+        for qui in ["pair", "moi"] { let _ = std::fs::remove_dir_all(chemin(qui)); }
+        let mut pair = Blockchain::new(chemin("pair").to_str().unwrap()).unwrap();
+        let mut moi = Blockchain::new(chemin("moi").to_str().unwrap()).unwrap();
+        let mut user = wots::HyperKeys::new(&[5u8; 32], 0);
+        let addr = format!("kyberB64.{}", hex::encode(user.root()));
+        let sortie = |id: &str, montant: u64| TransactionOutput { stealth_address: addr.clone(), kyber_capsule: id.into(), aes_vault: String::new(), amount: montant };
+
+        // Maillon 1 (bloc 2) : un dépôt de 100, dépensé en "a" (60) + "b" (40)
+        let mut tree = L2Tree::new();
+        let mut b = TraceBuilder::new(&mut tree, 0);
+        b.deposit(sortie(&deposit_id("WNS", 0), 100)).unwrap();
+        let mut t = tx(TransactionType::Standard,
+            vec![TransactionInput { utxo_id: deposit_id("WNS", 0), amount: 100, source_height: 0, owner_otp: String::new(), owner: 0 }],
+            vec![sortie("a", 60), sortie("b", 40)]);
+        t.owners = vec![crate::transaction::OwnerProof { root: hex::encode(user.root()), signature: None }];
+        let m = t.hash_data();
+        t.owners[0].signature = Some(user.sign(0, &m, |_| false, |_| true).unwrap());
+        b.tx(t).unwrap();
+        let (u1, t1, steps1) = (b.steps.last().unwrap().root_after.clone(), trace_root(&b.steps), b.steps.clone());
+        drop(b);
+        let mut seq = wots::HyperKeys::new(&[9u8; 32], 0);
+        let a1 = anchor(&mut seq, 0, 1, crate::transaction::L2_GENESIS_ROOT, "e1", 1, 100, &u1, &t1, vec![]);
+        let publie = publish(a1.clone(), &steps1);
+
+        // Le pair a reçu les étapes ; moi, l'ancrage ÉLAGUÉ (nœud revenu après des mois) : mon état est à récupérer
+        for i in 1..=(UNPEG_DELAY_BLOCKS + 1) {
+            pair.push_block(&block(i, if i == 2 { vec![publie.clone()] } else { vec![] })).unwrap();
+            moi.push_block(&block(i, if i == 2 { vec![a1.clone()] } else { vec![] })).unwrap();
+        }
+        assert!(pair.l2_state("WNS").unwrap().0.ok && pair.l2_state_to_recover().is_none());
+        assert_eq!(moi.l2_state("WNS").unwrap().0.ok, false);
+        assert_eq!(moi.l2_state_to_recover(), Some(("WNS".to_string(), 1, "h2".to_string(), u1.clone())));
+
+        // Le pair ne sert que l'état EXACT demandé, et jamais un état douteux
+        assert_eq!(pair.l2_state_batch("WNS", 1, "autre_bloc", 0, 1).0, 0);
+        assert_eq!(moi.l2_state_batch("WNS", 1, "h2", 0, 1).0, 0);
+
+        // Échange par lots (une case par lot). `falsifier` : le pair gonfle la sortie "a"
+        let recuperer = |moi: &Blockchain, falsifier: bool| -> Result<bool, String> {
+            let (n, _) = pair.l2_state_batch("WNS", 1, "h2", 0, 1);
+            let mut r = moi.begin_l2_state_rebuild("WNS", n)?;
+            loop {
+                let (n2, mut lot) = pair.l2_state_batch("WNS", 1, "h2", r.next(), 1);
+                assert_eq!(n2, n);
+                if lot.is_empty() { break; }
+                if falsifier && lot[0].1.id() == "a" { lot[0].1.output.amount += 1; }
+                r.push(lot)?;
+            }
+            moi.finish_l2_state_rebuild("WNS", 1, "h2", r)
+        };
+        assert!(recuperer(&moi, true).unwrap_err().contains("racine"));  // pair menteur : refusé
+        assert!(moi.l2_state("WNS").is_none());                            // rien d'adopté (arbre vidé, jamais servi)
+        assert!(moi.l2_state_to_recover().is_some());
+        assert_eq!(recuperer(&moi, false), Ok(true));                      // pair honnête : adopté
+        let (meta, etat) = moi.l2_state("WNS").unwrap();
+        assert_eq!(meta, L2StateMeta { l2_height: 1, block_hash: "h2".into(), ok: true });
+        assert_eq!(etat.root(), u1);
+        assert_eq!(etat.prove_member("a"), pair.l2_state("WNS").unwrap().1.prove_member("a"));
+        assert!(moi.l2_state_to_recover().is_none());
+        assert!(moi.begin_l2_state_rebuild("WNS", 3).is_err());           // un état sûr n'est jamais revidé
+
+        drop(pair);
+        drop(moi);
+        for qui in ["pair", "moi"] { let _ = std::fs::remove_dir_all(chemin(qui)); }
+    }
+
+    #[test]
+    fn inclusion_forcee_satisfaite_ou_gel() {
+        let path = std::env::temp_dir().join(format!("wattcoin_force_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+
+        // Bloc 1 : caution du séquenceur + dépôt de 5 pour l'utilisateur. Bloc 2 : ancrage #1 (le dépôt entre dans le L2).
+        let mut seq = wots::HyperKeys::new(&[9u8; 32], 0);
+        let mut user = wots::HyperKeys::new(&[3u8; 32], 0);
+        let user_addr = format!("kyberB64.{}", hex::encode(user.root()));
+        let lock = tx(TransactionType::L2BridgeLock { l2_target_name: "WNS".into(), l2_receiver_pubkey: user_addr.clone() }, vec![],
+            vec![TransactionOutput { stealth_address: "BRIDGE_L2_WNS".into(), kyber_capsule: "depot_1".into(), aes_vault: "5".into(), amount: 5 }]);
+        chain.push_block(&block(1, vec![stake(&hex::encode(seq.root()), "caution_1"), lock])).unwrap();
+        let mut tree = L2Tree::new();
+        let mut b = TraceBuilder::new(&mut tree, 0);
+        b.deposit(chain.l2_deposits("WNS", 1)[0].clone()).unwrap();
+        let steps1 = b.steps.clone();
+        drop(b);
+        let genesis = crate::transaction::L2_GENESIS_ROOT;
+        let a1 = publish(anchor(&mut seq, 0, 1, genesis, "etat_1", 1, 5, &steps1[0].root_after, &trace_root(&steps1), vec![]), &steps1);
+        chain.push_block(&block(2, vec![a1])).unwrap();
+        // 4b-3a : bloc 3 : le séquenceur ré-ancre aussitôt (#2, trace vide) : les preuves contre #1 restent bonnes
+        let u1 = steps1[0].root_after.clone();
+        chain.push_block(&block(3, vec![anchor(&mut seq, 5, 2, "etat_1", "etat_2", 1, 5, &u1, &trace_root(&[]), vec![])])).unwrap();
+
+        // La TX L2 censurée : l'utilisateur retire 2 vers le L1 et garde 3 (identifiant imposé)
+        let dest = format!("kyberB64.{}", hex::encode([4u8; 32]));
+        let mut l2 = Transaction { tx_type: TransactionType::Standard,
+            inputs: vec![TransactionInput { utxo_id: deposit_id("WNS", 0), amount: 5, source_height: 0, owner_otp: String::new(), owner: 0 }],
+            outputs: vec![
+                TransactionOutput { stealth_address: format!("{}{}", EXIT_PREFIX, dest), kyber_capsule: String::new(), aes_vault: String::new(), amount: 2 },
+                TransactionOutput { stealth_address: user_addr.clone(), kyber_capsule: String::new(), aes_vault: String::new(), amount: 3 }],
+            fee: 0, wots_signature: None, public_key: String::new(),
+            owners: vec![crate::transaction::OwnerProof { root: hex::encode(user.root()), signature: None }] };
+        l2.outputs[1].kyber_capsule = crate::l2trace::force_output_id(&l2, 1);
+        let m = l2.hash_data();
+        l2.owners[0].signature = Some(user.sign(0, &m, |_| false, |_| true).unwrap());
+        let h = hex::encode(l2.hash_data());
+        let preuve = tree.prove_member(&deposit_id("WNS", 0)).unwrap();
+        let force = |l2_height: u64, proofs: Vec<(crate::l2tree::Leaf, crate::l2tree::Path)>| tx(TransactionType::L2ForceTx {
+            l2_name: "WNS".into(), l2_height, tx: bincode::serialize(&l2).unwrap(), proofs }, vec![], vec![]);
+        let f = force(1, vec![preuve.clone()]);
+
+        // Recevable contre un ancrage valide (#1 malgré #2 après lui), entrée prouvée ; jamais avec un ancrage dans le même bloc
+        assert!(chain.check_force_tx(&f, 4, &mut HashSet::new()).is_ok());
+        assert!(chain.check_force_tx(&force(2, vec![preuve.clone()]), 4, &mut HashSet::new()).is_ok());   // même argent sous #2
+        assert!(chain.check_force_tx(&force(9, vec![preuve.clone()]), 4, &mut HashSet::new()).unwrap_err().contains("aucun ancrage valide"));
+        let (mut faux, chemin) = preuve.clone(); faux.output.amount = 50;
+        assert!(chain.check_force_tx(&force(1, vec![(faux, chemin)]), 4, &mut HashSet::new()).unwrap_err().contains("pas dans l'état"));
+        assert!(chain.check_force_tx(&f, 4, &mut HashSet::from(["WNS".to_string()])).is_err());
+        let mut bloc = HashSet::new();
+        for _ in 0..MAX_FORCES_PER_BLOCK { chain.check_force_tx(&f, 4, &mut bloc).unwrap(); }
+        assert!(chain.check_force_tx(&f, 4, &mut bloc).is_err());                     // au plus MAX_FORCES_PER_BLOCK par bloc
+
+        // Bloc 4 : le forçage est gravé. Sans ancrage qui le satisfait, le L2 gèle après FORCE_DELAY_BLOCKS (bien avant le gel ordinaire)
+        chain.push_block(&block(4, vec![f.clone()])).unwrap();
+        assert_eq!(chain.pending_forces("WNS").len(), 1);
+        assert!(!chain.l2_frozen("WNS", 4 + FORCE_DELAY_BLOCKS));
+        assert!(chain.l2_frozen("WNS", 4 + FORCE_DELAY_BLOCKS + 1));
+
+        // L'ancrage #3 inclut la TX forcée : il DOIT la déclarer, et rien d'autre
+        let mut b = TraceBuilder::new(&mut tree, 1);
+        b.tx(l2.clone()).unwrap();
+        let steps2 = b.steps.clone();
+        drop(b);
+        let (u2, t2) = (steps2[0].root_after.clone(), trace_root(&steps2));
+        let retrait = TransactionOutput { stealth_address: dest.clone(), kyber_capsule: crate::transaction::unpeg_capsule("WNS", 3, 0), aes_vault: "2".into(), amount: 2 };
+        let a2 = |seq: &mut wots::HyperKeys, leaf: u64, forced: Vec<String>|
+            publish(anchor_f(seq, leaf, 3, "etat_2", "etat_3", 1, 3, &u2, &t2, vec![retrait.clone()], forced), &steps2);
+        assert!(chain.check_anchor_tx(&a2(&mut seq, 1, vec![]), &mut HashSet::new()).unwrap_err().contains("inclusions forcées"));            // oubli
+        assert!(chain.check_anchor_tx(&a2(&mut seq, 2, vec![h.clone(), "cd".repeat(64)]), &mut HashSet::new()).unwrap_err().contains("inclusions forcées")); // invention
+        assert!(chain.check_anchor_tx(&a2(&mut seq, 3, vec![h.clone()]), &mut HashSet::from(["FORCE:WNS:0".to_string()])).is_err()); // même bloc qu'un forçage
+        let bon = a2(&mut seq, 4, vec![h.clone()]);
+        assert!(chain.check_anchor_tx(&bon, &mut HashSet::new()).is_ok());
+
+        // Bloc 5 : satisfait, plus rien en attente ; le gel ne vient plus que du silence ordinaire du séquenceur
+        chain.push_block(&block(5, vec![bon])).unwrap();
+        assert!(chain.pending_forces("WNS").is_empty());
+        assert!(!chain.l2_frozen("WNS", 4 + FORCE_DELAY_BLOCKS + 1));
+        assert!(chain.l2_frozen("WNS", 5 + L2_FREEZE_BLOCKS));
+
+        // 4b-3a : l'entrée est désormais dépensée par #3 : la forcer encore contre #1 est refusé (rien qu'on puisse inclure)
+        assert!(chain.check_force_tx(&f, 6, &mut HashSet::new()).unwrap_err().contains("déjà été dépensée"));
 
         drop(chain);
         let _ = std::fs::remove_dir_all(&path);

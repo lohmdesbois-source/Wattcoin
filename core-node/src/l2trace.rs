@@ -20,14 +20,41 @@
 use serde::{Serialize, Deserialize};
 use sha2::{Digest, Sha512};
 use crate::transaction::{can_spend, Transaction, TransactionOutput, TransactionType};
-use crate::l2tree::{self, InsertWitness, L2Tree, Leaf, Path, RemoveWitness, TreeRoot};
+use crate::l2tree::{self, InsertWitness, L2Tree, Leaf, Path, RemoveWitness, TreeRoot, TreeStore};
 
 /// Adresse d'une sortie qui QUITTE le L2 : "EXIT_<kyber>.<R>" (payée sur le L1)
 pub const EXIT_PREFIX: &str = "EXIT_";
 /// Identifiant réservé aux sorties créées par un dépôt
 pub const DEPOSIT_PREFIX: &str = "DEPOSIT_";
+/// 4b-1 : identifiant IMPOSÉ des sorties gardées d'une transaction forçable (inclusion forcée) : FORCE_<base>_<i>
+pub const FORCE_PREFIX: &str = "FORCE_";
 /// Identifiants qu'une transaction L2 ne peut JAMAIS créer
-const RESERVED_IDS: [&str; 2] = [DEPOSIT_PREFIX, "UNPEG_"];
+/// (FORCE_ : seulement l'identifiant imposé par force_output_id, jamais un autre)
+const RESERVED_IDS: [&str; 3] = [DEPOSIT_PREFIX, "UNPEG_", FORCE_PREFIX];
+
+/// 4b-1 : base des identifiants imposés : le hash de la TX, ses identifiants de sorties gardées mis à blanc.
+/// Personne ne peut créer FORCE_<base>_<i> sans être CETTE transaction : aucune collision ne peut bloquer son inclusion.
+fn force_base(tx: &Transaction) -> String {
+    let mut t = tx.clone();
+    for o in t.outputs.iter_mut().filter(|o| !is_exit(o)) { o.kyber_capsule.clear(); }
+    hex::encode(t.hash_data())
+}
+
+/// 4b-1 : identifiant imposé de la sortie n° i (son rang parmi TOUTES les sorties de la TX)
+pub fn force_output_id(tx: &Transaction, i: usize) -> String {
+    format!("{}{}_{}", FORCE_PREFIX, force_base(tx), i)
+}
+
+/// 4b-1 : une transaction L2 FORÇABLE : les règles de toute transaction L2, et TOUTES ses sorties gardées
+/// portent l'identifiant imposé (le séquenceur peut donc toujours l'inclure, tant que ses entrées existent)
+pub fn check_forceable(tx: &Transaction) -> Result<(), String> {
+    tx_rules(tx)?;
+    let base = force_base(tx);
+    for (i, o) in tx.outputs.iter().enumerate().filter(|(_, o)| !is_exit(o)) {
+        if o.kyber_capsule != format!("{}{}_{}", FORCE_PREFIX, base, i) { return Err(format!("sortie #{} : identifiant imposé FORCE_… attendu", i)); }
+    }
+    Ok(())
+}
 
 /// Identifiant de la sortie du k-ième dépôt vers ce L2
 pub fn deposit_id(l2_name: &str, k: u64) -> String {
@@ -93,9 +120,13 @@ fn tx_rules(tx: &Transaction) -> Result<(), String> {
         if i.utxo_id.is_empty() || !seen.insert(i.utxo_id.as_str()) { return Err("entrée vide ou en double".into()); }
     }
     let mut ids = std::collections::HashSet::new();
-    for o in tx.outputs.iter().filter(|o| !is_exit(o)) {
+    let mut base: Option<String> = None; // 4b-1 : calculée une fois, seulement si une sortie porte FORCE_
+    for (i, o) in tx.outputs.iter().enumerate().filter(|(_, o)| !is_exit(o)) {
         let id = o.kyber_capsule.as_str();
-        if id.is_empty() || RESERVED_IDS.iter().any(|p| id.starts_with(p)) { return Err("identifiant de sortie vide ou réservé".into()); }
+        // 4b-1 : FORCE_… n'est permis que s'il est EXACTEMENT l'identifiant imposé de cette sortie
+        let forced_ok = id.starts_with(FORCE_PREFIX)
+            && id == format!("{}{}_{}", FORCE_PREFIX, base.get_or_insert_with(|| force_base(tx)), i);
+        if id.is_empty() || (!forced_ok && RESERVED_IDS.iter().any(|p| id.starts_with(p))) { return Err("identifiant de sortie vide ou réservé".into()); }
         if !ids.insert(id) { return Err("identifiant de sortie en double".into()); }
     }
     Ok(())
@@ -278,6 +309,25 @@ pub fn verify_trace(root: &TraceRoot, step: &Step, path: &[String]) -> bool {
     seal(root.len, &cur) == root.hash
 }
 
+/// 4a-3b : rejoue des étapes PUBLIÉES sur un arbre, dans n'importe quel magasin (mémoire ou disque).
+/// Chaque étape doit partir de la racine du moment et arriver à la sienne : sinon cet arbre n'est pas celui de la trace.
+/// Une seule définition des mouvements : un dépôt ajoute sa sortie ; une TX dépense ses entrées puis ajoute ses sorties
+/// gardées (une sortie EXIT_ quitte le L2, elle n'entre pas dans l'arbre).
+pub fn replay<S: TreeStore>(tree: &mut L2Tree<S>, steps: &[Step]) -> Result<(), String> {
+    for s in steps {
+        if tree.root() != s.root_before { return Err(format!("étape #{} : ne part pas de l'état du nœud", s.index)); }
+        match &s.kind {
+            StepKind::Deposit { output, .. } => { tree.insert(output.clone())?; }
+            StepKind::Tx(tx) => {
+                for i in &tx.inputs { tree.remove(&i.utxo_id)?; }
+                for o in tx.outputs.iter().filter(|o| !is_exit(o)) { tree.insert(o.clone())?; }
+            }
+        }
+        if tree.root() != s.root_after { return Err(format!("étape #{} : n'arrive pas à sa racine", s.index)); }
+    }
+    Ok(())
+}
+
 // ------------------- Construction (séquenceur, pairs) -------------------
 
 /// Applique dépôts et transactions à l'arbre en notant chaque étape et ses témoins.
@@ -325,7 +375,7 @@ impl<'a> TraceBuilder<'a> {
             let o = self.tree.get(&input.utxo_id).ok_or("entrée inexistante")?;
             if o.amount != input.amount { return Err("montant d'entrée faux".into()); }
             let owner = tx.owners.get(input.owner as usize).ok_or("entrée sans preuve de propriété")?;
-            if !can_spend(o, &owner.root, &input.owner_otp) { return Err("entrée qui n'appartient pas au signataire".into()); }
+            if !can_spend(&o, &owner.root, &input.owner_otp) { return Err("entrée qui n'appartient pas au signataire".into()); }
         }
         if tx.outputs.iter().filter(|o| !is_exit(o)).any(|o| self.tree.get(&o.kyber_capsule).is_some()) {
             return Err("sortie déjà existante".into());
@@ -456,5 +506,32 @@ mod tests {
         // 5. Contestation bidon d'une étape honnête : témoins d'une autre étape → rejetée
         assert!(matches!(verify_step(&honest.0, &wits[3]), Verdict::BadWitness(_)));
         assert!(matches!(verify_step(&honest.0, &[]), Verdict::BadWitness(_)));
+    }
+
+    #[test]
+    fn une_tx_forcable_a_ses_identifiants_imposes() {
+        // R2 retire 30 de "a" (60) vers le L1 et garde 30 : identifiant imposé calculé AVANT la signature
+        let mut k = keys("R2");
+        let mut t = Transaction { tx_type: TransactionType::Standard,
+            inputs: vec![TransactionInput { utxo_id: "a".into(), amount: 60, source_height: 0, owner_otp: String::new(), owner: 0 }],
+            outputs: vec![exit("", "R2", 30), out("", "R2", 30)], fee: 0, wots_signature: None, public_key: String::new(),
+            owners: vec![OwnerProof { root: hex::encode(k.root()), signature: None }] };
+        let id = force_output_id(&t, 1);
+        t.outputs[1].kyber_capsule = id.clone();
+        assert_eq!(force_output_id(&t, 1), id);                                   // l'identifiant ne dépend pas de lui-même
+        let msg = t.hash_data();
+        t.owners[0].signature = Some(k.sign(0, &msg, |_| false, |_| true).unwrap());
+        check_forceable(&t).unwrap();
+
+        // Le séquenceur l'inclut comme toute transaction
+        let mut tree = L2Tree::new();
+        let mut b = scenario(&mut tree);
+        b.tx(t).unwrap();
+
+        // Un FORCE_ qui n'est pas l'identifiant imposé : refusé partout ; un identifiant libre : pas forçable
+        assert!(b.tx(tx("R2", &[("c", 20)], vec![out("FORCE_faux_0", "R2", 20)])).is_err());
+        let libre = tx("R2", &[("c", 20)], vec![out("libre", "R2", 20)]);
+        assert!(check_forceable(&libre).is_err());
+        assert!(b.tx(libre).is_ok());
     }
 }

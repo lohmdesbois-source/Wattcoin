@@ -206,49 +206,179 @@ pub struct InsertWitness { pub low: Leaf, pub low_path: Path, pub slot_path: Pat
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoveWitness { pub leaf: Leaf, pub leaf_path: Path, pub pred: Leaf, pub pred_path: Path }
 
-#[derive(Clone)]
-pub struct L2Tree {
-    leaves: HashMap<u64, Leaf>,          // cases occupées
-    index_of: BTreeMap<String, u64>,     // id → case, TRIÉ (sentinelle "" comprise)
-    nodes: HashMap<(usize, u64), (Hash, u64)>, // nœuds non vides (niveau, position)
-    empty: Vec<(Hash, u64)>,
+// ------------------- Le magasin (4a-3a) : mémoire OU disque -------------------
+
+/// Où vivent les cases et les nœuds d'un arbre. UNE seule définition de l'arbre (hachage, insertion, suppression)
+/// au-dessus : en mémoire pour le séquenceur, le wallet et les tests ; sur disque (sled) pour le nœud L1,
+/// qui ne peut pas tenir des millions de sorties en RAM.
+/// Lecture : None = absent (case vide, nœud vide). Écriture : Err seulement si le disque refuse.
+pub trait TreeStore {
+    fn node(&self, lvl: usize, pos: u64) -> Option<([u8; 64], u64)>;
+    fn put_node(&mut self, lvl: usize, pos: u64, n: ([u8; 64], u64)) -> Result<(), String>;
+    fn leaf(&self, index: u64) -> Option<Leaf>;
+    fn put_leaf(&mut self, index: u64, leaf: Option<&Leaf>) -> Result<(), String>;
+    fn index_of(&self, id: &str) -> Option<u64>;
+    fn put_index(&mut self, id: &str, index: Option<u64>) -> Result<(), String>;
+    /// Case du plus grand identifiant < id (la sentinelle "" précède tout)
+    fn below(&self, id: &str) -> Option<u64>;
+    /// 0 = magasin vierge (un arbre initialisé a toujours next_index ≥ 1)
+    fn next_index(&self) -> u64;
+    fn put_next_index(&mut self, n: u64) -> Result<(), String>;
+}
+
+/// Magasin en mémoire (séquenceur, wallet, tests)
+#[derive(Clone, Default)]
+pub struct MemStore {
+    leaves: HashMap<u64, Leaf>,                  // cases occupées
+    index_of: BTreeMap<String, u64>,             // id → case, TRIÉ (sentinelle "" comprise)
+    nodes: HashMap<(usize, u64), (Hash, u64)>,   // nœuds non vides (niveau, position)
     next_index: u64,
 }
 
-impl L2Tree {
-    /// Arbre neuf : la sentinelle (id "", montant 0) occupe la case 0
+impl TreeStore for MemStore {
+    fn node(&self, lvl: usize, pos: u64) -> Option<([u8; 64], u64)> { self.nodes.get(&(lvl, pos)).copied() }
+    fn put_node(&mut self, lvl: usize, pos: u64, n: ([u8; 64], u64)) -> Result<(), String> { self.nodes.insert((lvl, pos), n); Ok(()) }
+    fn leaf(&self, index: u64) -> Option<Leaf> { self.leaves.get(&index).cloned() }
+    fn put_leaf(&mut self, index: u64, leaf: Option<&Leaf>) -> Result<(), String> {
+        match leaf { Some(l) => { self.leaves.insert(index, l.clone()); } None => { self.leaves.remove(&index); } }
+        Ok(())
+    }
+    fn index_of(&self, id: &str) -> Option<u64> { self.index_of.get(id).copied() }
+    fn put_index(&mut self, id: &str, index: Option<u64>) -> Result<(), String> {
+        match index { Some(i) => { self.index_of.insert(id.to_string(), i); } None => { self.index_of.remove(id); } }
+        Ok(())
+    }
+    fn below(&self, id: &str) -> Option<u64> { self.index_of.range(..id.to_string()).next_back().map(|(_, &i)| i) }
+    fn next_index(&self) -> u64 { self.next_index }
+    fn put_next_index(&mut self, n: u64) -> Result<(), String> { self.next_index = n; Ok(()) }
+}
+
+/// Magasin sur disque (nœud L1) : un arbre sled par L2. Clés :
+///   'n' + niveau + position → hash ‖ somme      'l' + case → feuille (bincode)
+///   'i' + identifiant       → case               'm'        → next_index
+/// L'ordre des octets de sled est celui des String de MemStore : `below` donne la même case.
+#[derive(Clone)]
+pub struct SledStore(pub sled::Tree);
+
+fn skey(tag: u8, rest: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(1 + rest.len());
+    k.push(tag);
+    k.extend_from_slice(rest);
+    k
+}
+
+fn node_key(lvl: usize, pos: u64) -> Vec<u8> {
+    let mut k = vec![b'n', lvl as u8];
+    k.extend_from_slice(&pos.to_be_bytes());
+    k
+}
+
+fn be_u64(v: &[u8]) -> Option<u64> { Some(u64::from_be_bytes(v.try_into().ok()?)) }
+
+impl TreeStore for SledStore {
+    fn node(&self, lvl: usize, pos: u64) -> Option<([u8; 64], u64)> {
+        let v = self.0.get(node_key(lvl, pos)).ok()??;
+        if v.len() != 72 { return None; }
+        let mut h = [0u8; 64];
+        h.copy_from_slice(&v[..64]);
+        Some((h, be_u64(&v[64..])?))
+    }
+    fn put_node(&mut self, lvl: usize, pos: u64, n: ([u8; 64], u64)) -> Result<(), String> {
+        let mut v = n.0.to_vec();
+        v.extend_from_slice(&n.1.to_be_bytes());
+        self.0.insert(node_key(lvl, pos), v).map(|_| ()).map_err(|e| e.to_string())
+    }
+    fn leaf(&self, index: u64) -> Option<Leaf> {
+        bincode::deserialize(&self.0.get(skey(b'l', &index.to_be_bytes())).ok()??).ok()
+    }
+    fn put_leaf(&mut self, index: u64, leaf: Option<&Leaf>) -> Result<(), String> {
+        let k = skey(b'l', &index.to_be_bytes());
+        match leaf {
+            Some(l) => self.0.insert(k, bincode::serialize(l).map_err(|e| e.to_string())?).map(|_| ()),
+            None => self.0.remove(k).map(|_| ()),
+        }.map_err(|e| e.to_string())
+    }
+    fn index_of(&self, id: &str) -> Option<u64> { be_u64(&self.0.get(skey(b'i', id.as_bytes())).ok()??) }
+    fn put_index(&mut self, id: &str, index: Option<u64>) -> Result<(), String> {
+        let k = skey(b'i', id.as_bytes());
+        match index {
+            Some(i) => self.0.insert(k, i.to_be_bytes().to_vec()).map(|_| ()),
+            None => self.0.remove(k).map(|_| ()),
+        }.map_err(|e| e.to_string())
+    }
+    fn below(&self, id: &str) -> Option<u64> {
+        let (_, v) = self.0.range(vec![b'i']..skey(b'i', id.as_bytes())).next_back()?.ok()?;
+        be_u64(&v)
+    }
+    fn next_index(&self) -> u64 { self.0.get([b'm']).ok().flatten().and_then(|v| be_u64(&v)).unwrap_or(0) }
+    fn put_next_index(&mut self, n: u64) -> Result<(), String> {
+        self.0.insert([b'm'], n.to_be_bytes().to_vec()).map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+// ------------------- L'arbre complet (séquenceur, pairs, nœud) -------------------
+
+#[derive(Clone)]
+pub struct L2Tree<S: TreeStore = MemStore> {
+    store: S,
+    empty: Vec<(Hash, u64)>,
+}
+
+impl L2Tree<MemStore> {
+    /// Arbre neuf en mémoire : la sentinelle (id "", montant 0) occupe la case 0
     pub fn new() -> Self {
-        let mut t = L2Tree { leaves: HashMap::new(), index_of: BTreeMap::new(), nodes: HashMap::new(), empty: empty_hashes(), next_index: 1 };
-        let sentinel = Leaf {
-            output: TransactionOutput { stealth_address: String::new(), kyber_capsule: String::new(), aes_vault: String::new(), amount: 0 },
-            next_id: String::new(),
-        };
-        t.index_of.insert(String::new(), 0);
-        t.set(0, Some(sentinel));
-        t
+        Self::with_store(MemStore::default()).expect("la mémoire ne refuse jamais d'écrire")
+    }
+}
+
+impl<S: TreeStore> L2Tree<S> {
+    /// 4a-3a : ouvre l'arbre d'un magasin. Un magasin vierge reçoit la sentinelle (id "", montant 0) en case 0 ;
+    /// un magasin déjà rempli (l'état d'un nœud, sur disque) est repris tel quel.
+    pub fn with_store(store: S) -> Result<Self, String> {
+        let mut t = L2Tree { store, empty: empty_hashes() };
+        if t.store.next_index() == 0 {
+            let sentinel = Leaf {
+                output: TransactionOutput { stealth_address: String::new(), kyber_capsule: String::new(), aes_vault: String::new(), amount: 0 },
+                next_id: String::new(),
+            };
+            t.store.put_index("", Some(0))?;
+            t.set(0, Some(sentinel))?;
+            t.store.put_next_index(1)?;
+        }
+        Ok(t)
+    }
+
+    /// 4a-3a : reconstruit un arbre à partir de ses cases (l'instantané d'un pair), dans un magasin VIERGE.
+    /// Ne prouve rien seul : l'appelant compare root() à la racine ANCRÉE (le consensus juge, jamais le pair).
+    /// 4a-3d : une seule définition de la reconstruction (Rebuild), ici en un seul lot.
+    pub fn from_leaves(store: S, leaves: impl IntoIterator<Item = (u64, Leaf)>, next_index: u64) -> Result<Self, String> {
+        let mut r = Rebuild::new(store, next_index)?;
+        r.push(leaves)?;
+        r.finish()
     }
 
     fn node(&self, lvl: usize, pos: u64) -> (Hash, u64) {
-        self.nodes.get(&(lvl, pos)).copied().unwrap_or(self.empty[lvl])
+        self.store.node(lvl, pos).unwrap_or(self.empty[lvl])
     }
 
     /// Écrit une case et remonte jusqu'à la racine (TREE_DEPTH hachages)
-    fn set(&mut self, index: u64, leaf: Option<Leaf>) {
+    fn set(&mut self, index: u64, leaf: Option<Leaf>) -> Result<(), String> {
         let h = leaf_hash(leaf.as_ref());
-        match leaf { Some(l) => { self.leaves.insert(index, l); } None => { self.leaves.remove(&index); } }
-        self.nodes.insert((0, index), h);
+        self.store.put_leaf(index, leaf.as_ref())?;
+        self.store.put_node(0, index, h)?;
         let mut pos = index;
         for lvl in 0..TREE_DEPTH {
             let (l, r) = (self.node(lvl, pos & !1), self.node(lvl, pos | 1));
             pos >>= 1;
-            let n = node_hash(&l, &r).expect("le total d'un L2 ne dépasse jamais u64");
-            self.nodes.insert((lvl + 1, pos), n);
+            let n = node_hash(&l, &r).ok_or("le total d'un L2 ne dépasse jamais u64")?;
+            self.store.put_node(lvl + 1, pos, n)?;
         }
+        Ok(())
     }
 
     pub fn root(&self) -> TreeRoot {
         let (h, s) = self.node(TREE_DEPTH, 0);
-        TreeRoot { hash: hex::encode(h), sum: s, next_index: self.next_index }
+        TreeRoot { hash: hex::encode(h), sum: s, next_index: self.store.next_index() }
     }
 
     pub fn path(&self, index: u64) -> Path {
@@ -259,58 +389,114 @@ impl L2Tree {
         Path { index, siblings }
     }
 
-    pub fn get(&self, id: &str) -> Option<&TransactionOutput> {
-        self.index_of.get(id).and_then(|i| self.leaves.get(i)).map(|l| &l.output).filter(|_| !id.is_empty())
+    pub fn get(&self, id: &str) -> Option<TransactionOutput> {
+        if id.is_empty() { return None; }
+        self.store.index_of(id).and_then(|i| self.store.leaf(i)).map(|l| l.output)
     }
 
     /// Preuve de présence : (feuille, chemin)
     pub fn prove_member(&self, id: &str) -> Option<(Leaf, Path)> {
         if id.is_empty() { return None; }
-        let i = *self.index_of.get(id)?;
-        Some((self.leaves.get(&i)?.clone(), self.path(i)))
+        let i = self.store.index_of(id)?;
+        Some((self.store.leaf(i)?, self.path(i)))
     }
 
     /// Preuve d'absence : la feuille basse (plus grand id < id) et son chemin
     pub fn prove_absent(&self, id: &str) -> Option<(Leaf, Path)> {
-        if id.is_empty() || self.index_of.contains_key(id) { return None; }
-        let (_, &i) = self.index_of.range(..id.to_string()).next_back()?;
-        Some((self.leaves.get(&i)?.clone(), self.path(i)))
+        if id.is_empty() || self.store.index_of(id).is_some() { return None; }
+        let i = self.store.below(id)?;
+        Some((self.store.leaf(i)?, self.path(i)))
     }
 
     /// Ajoute une sortie. Renvoie les témoins qui permettent au L1 de refaire la même mise à jour.
     pub fn insert(&mut self, output: TransactionOutput) -> Result<InsertWitness, String> {
         let id = output.kyber_capsule.clone();
         if id.is_empty() { return Err("identifiant de sortie vide".into()); }
-        if self.next_index >= (1u64 << TREE_DEPTH) { return Err("arbre plein".into()); }
+        if self.store.next_index() >= (1u64 << TREE_DEPTH) { return Err("arbre plein".into()); }
         let (low, low_path) = self.prove_absent(&id).ok_or("identifiant déjà présent")?;
         if self.root().sum.checked_add(output.amount).is_none() { return Err("total du L2 hors limites".into()); }
 
         let low_index = low_path.index;
-        self.set(low_index, Some(Leaf { output: low.output.clone(), next_id: id.clone() }));
-        let slot = self.next_index;
+        self.set(low_index, Some(Leaf { output: low.output.clone(), next_id: id.clone() }))?;
+        let slot = self.store.next_index();
         let slot_path = self.path(slot);
-        self.set(slot, Some(Leaf { output, next_id: low.next_id.clone() }));
-        self.index_of.insert(id, slot);
-        self.next_index += 1;
+        self.set(slot, Some(Leaf { output, next_id: low.next_id.clone() }))?;
+        self.store.put_index(&id, Some(slot))?;
+        self.store.put_next_index(slot + 1)?;
         Ok(InsertWitness { low, low_path, slot_path })
     }
 
     /// Dépense une sortie. Renvoie la sortie et les témoins pour le L1.
     pub fn remove(&mut self, id: &str) -> Result<(TransactionOutput, RemoveWitness), String> {
         let (leaf, leaf_path) = self.prove_member(id).ok_or("sortie inexistante")?;
-        self.set(leaf_path.index, None);
-        self.index_of.remove(id);
+        self.set(leaf_path.index, None)?;
+        self.store.put_index(id, None)?;
 
-        let (_, &pi) = self.index_of.range(..id.to_string()).next_back().expect("la sentinelle précède tout");
-        let pred = self.leaves.get(&pi).expect("prédécesseur présent").clone();
+        let pi = self.store.below(id).ok_or("la sentinelle précède tout")?;
+        let pred = self.store.leaf(pi).ok_or("prédécesseur absent")?;
         let pred_path = self.path(pi);
-        self.set(pi, Some(Leaf { output: pred.output.clone(), next_id: leaf.next_id.clone() }));
+        self.set(pi, Some(Leaf { output: pred.output.clone(), next_id: leaf.next_id.clone() }))?;
         Ok((leaf.output.clone(), RemoveWitness { leaf, leaf_path, pred, pred_path }))
     }
 }
 
-impl Default for L2Tree {
+impl Default for L2Tree<MemStore> {
     fn default() -> Self { Self::new() }
+}
+
+/// 4a-3d : RECONSTRUCTION PAR LOTS d'un arbre (l'instantané d'un pair arrive en plusieurs messages), dans un magasin VIERGE.
+/// Les cases arrivent dans l'ordre STRICT des index : aucune case écrite deux fois, aucun identifiant en double.
+/// Le magasin reste vierge (next_index = 0) jusqu'à finish() : un arrêt en cours de route ne laisse jamais un arbre qui a l'air complet.
+/// Ne prouve rien seul : l'appelant compare root() à la racine ANCRÉE (le consensus juge, jamais le pair).
+pub struct Rebuild<S: TreeStore> {
+    tree: L2Tree<S>,
+    next_index: u64, // le prochain index libre annoncé (engagé par la racine)
+    next: u64,       // première case encore attendue
+}
+
+impl<S: TreeStore> Rebuild<S> {
+    pub fn new(store: S, next_index: u64) -> Result<Self, String> {
+        if store.next_index() != 0 { return Err("magasin non vierge".into()); }
+        if next_index == 0 || next_index > (1u64 << TREE_DEPTH) { return Err("prochain index hors de l'arbre".into()); }
+        Ok(Rebuild { tree: L2Tree { store, empty: empty_hashes() }, next_index, next: 0 })
+    }
+
+    /// Les cases suivantes, index strictement croissants
+    pub fn push(&mut self, leaves: impl IntoIterator<Item = (u64, Leaf)>) -> Result<(), String> {
+        for (i, leaf) in leaves {
+            if i < self.next { return Err("case hors d'ordre ou en double".into()); }
+            if i >= self.next_index { return Err("case hors de l'arbre".into()); }
+            if self.tree.store.index_of(leaf.id()).is_some() { return Err("identifiant en double".into()); }
+            self.tree.store.put_index(leaf.id(), Some(i))?;
+            self.tree.set(i, Some(leaf))?;
+            self.next = i + 1;
+        }
+        Ok(())
+    }
+
+    /// Première case encore attendue (où reprendre la demande)
+    pub fn next(&self) -> u64 { self.next }
+
+    /// Toutes les cases sont là : l'arbre prend son prochain index libre
+    pub fn finish(mut self) -> Result<L2Tree<S>, String> {
+        self.tree.store.put_next_index(self.next_index)?;
+        Ok(self.tree)
+    }
+}
+
+impl L2Tree<SledStore> {
+    /// 4a-3d : les cases occupées à partir de `from`, dans l'ordre des index, lot borné en octets (au moins une case)
+    pub fn leaves_from(&self, from: u64, max_bytes: usize) -> Vec<(u64, Leaf)> {
+        let (mut out, mut size) = (Vec::new(), 0usize);
+        for r in self.store.0.range(skey(b'l', &from.to_be_bytes())..vec![b'm']) {
+            let Ok((k, v)) = r else { break };
+            let (Some(i), Ok(leaf)) = (be_u64(&k[1..]), bincode::deserialize::<Leaf>(&v)) else { break };
+            if !out.is_empty() && size + 8 + v.len() > max_bytes { break; }
+            size += 8 + v.len();
+            out.push((i, leaf));
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -410,5 +596,55 @@ mod tests {
         let mut menteuse = before.clone(); menteuse.sum += 1;
         let (leaf, path) = t.prove_member("b").unwrap();
         assert!(!verify_member(&menteuse, &leaf, &path));
+    }
+
+    #[test]
+    fn meme_racine_en_memoire_sur_disque_et_reconstruite() {
+        let db = sled::Config::new().temporary(true).open().unwrap();
+        let disque = || SledStore(db.open_tree("l2state_TEST").unwrap());
+        let (mut mem, mut dsk) = (L2Tree::new(), L2Tree::with_store(disque()).unwrap());
+        assert_eq!(mem.root(), dsk.root());
+
+        // Même suite d'insertions et de dépenses : mêmes témoins, mêmes racines, à chaque pas
+        for i in 0..40u64 {
+            if i % 4 == 3 {
+                let id = format!("id{:02}", i - 2);
+                assert_eq!(mem.remove(&id).unwrap(), dsk.remove(&id).unwrap());
+            } else {
+                let o = out(&format!("id{:02}", i), i + 1);
+                assert_eq!(mem.insert(o.clone()).unwrap(), dsk.insert(o).unwrap());
+            }
+            assert_eq!(mem.root(), dsk.root());
+        }
+        assert_eq!(mem.prove_member("id06"), dsk.prove_member("id06"));
+        assert_eq!(mem.prove_absent("id03"), dsk.prove_absent("id03"));
+        assert_eq!(mem.get("id06"), dsk.get("id06"));
+
+        // L'état sur disque se rouvre tel quel (redémarrage du nœud)
+        drop(dsk);
+        assert_eq!(L2Tree::with_store(disque()).unwrap().root(), mem.root());
+
+        // Reconstruction depuis les cases (instantané d'un pair) : même racine ; une case falsifiée → autre racine
+        let n = mem.root().next_index;
+        let cases: Vec<(u64, Leaf)> = (0..n).filter_map(|i| mem.store.leaf(i).map(|l| (i, l))).collect();
+        assert_eq!(L2Tree::from_leaves(MemStore::default(), cases.clone(), n).unwrap().root(), mem.root());
+        let mut faux = cases.clone();
+        faux[1].1.output.amount += 1;
+        assert_ne!(L2Tree::from_leaves(MemStore::default(), faux, n).unwrap().root(), mem.root());
+        assert!(L2Tree::from_leaves(disque(), cases, n).is_err()); // magasin non vierge
+
+        // 4a-3d : lu sur disque par lots (une case par lot), reconstruit ailleurs : même racine
+        let source = L2Tree::with_store(disque()).unwrap();
+        let mut r = Rebuild::new(SledStore(db.open_tree("l2state_COPIE").unwrap()), n).unwrap();
+        loop {
+            let lot = source.leaves_from(r.next(), 1);
+            if lot.is_empty() { break; }
+            assert_eq!(lot.len(), 1);
+            r.push(lot).unwrap();
+        }
+        assert_eq!(r.finish().unwrap().root(), mem.root());
+        let mut r = Rebuild::new(MemStore::default(), n).unwrap();
+        r.push(source.leaves_from(0, usize::MAX)).unwrap();
+        assert!(r.push(source.leaves_from(0, 1)).is_err());       // case déjà reçue : refusée
     }
 }
