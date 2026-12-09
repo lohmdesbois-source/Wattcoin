@@ -1190,6 +1190,42 @@ pub async fn start_api_server(
             }
         });
 
+    // 4b-3c : PREUVE POUR L'INCLUSION FORCÉE. La feuille et son chemin dans l'état final du L2 tenu par CE nœud :
+    // le wallet construit son L2ForceTx (l2_height + proofs) sans séquenceur. Contrairement à exit_proof, PAS de
+    // comparaison avec le dernier ancrage : une force peut viser N'IMPORTE QUEL ancrage valide (4b-3a), et l'état
+    // final (meta.ok) est justement celui qui ne peut plus être annulé. C'est check_force_tx qui juge (racine
+    // ancrée + entrées non dépensées par un ancrage postérieur) : une preuve fausse ne passerait jamais.
+    let get_l2_force_proof = warp::path!("l2" / "force_proof" / String / String)
+        .and(warp::get())
+        .and(chain_filter.clone())
+        .map(|l2_name: String, id: String, chain_arc: Arc<Mutex<Blockchain>>| {
+            let chain_guard = chain_arc.lock().unwrap();
+            let Some((meta, etat)) = chain_guard.l2_state(&l2_name) else {
+                return warp::reply::json(&serde_json::json!({ "error": "aucun état final de ce L2 sur ce nœud", "l2_name": l2_name }));
+            };
+            if !meta.ok {
+                return warp::reply::json(&serde_json::json!({
+                    "error": "état final de ce nœud à récupérer (synchronisation en cours)",
+                    "l2_name": l2_name, "l2_height": meta.l2_height, "state_ok": meta.ok
+                }));
+            }
+            let racine = etat.root();
+            match etat.prove_member(&id) {
+                None => warp::reply::json(&serde_json::json!({
+                    "error": "sortie absente de l'état final (déjà dépensée, ou pas encore ancrée)",
+                    "l2_name": l2_name, "id": id
+                })),
+                Some((leaf, path)) => warp::reply::json(&serde_json::json!({
+                    "l2_name": l2_name,
+                    "l2_height": meta.l2_height,
+                    "utxo_root": racine,
+                    "frozen": chain_guard.l2_frozen(&l2_name, chain_guard.current_height + 1),
+                    "leaf": leaf,
+                    "path": path
+                })),
+            }
+        });
+
 	// Expose la clé Kyber pour le chiffrement des Wallets
     let pubkey_clone = node_kyber_pub.clone();
     let get_pubkey = warp::path("pubkey")
@@ -1337,6 +1373,7 @@ pub async fn start_api_server(
 		.or(get_l2_status)
 		.or(get_l2_peg)
 		.or(get_l2_exit_proof) // 4a-3c : preuve de sortie de secours (feuille + chemin dans l'état final)
+		.or(get_l2_force_proof) // 4b-3c : preuve pour l'inclusion forcée (vise l'état final, quel que soit le dernier ancrage)
         .or(get_fee_schedule) // La nouvelle route dynamique pour les frais !
 		.or(get_fee_estimate) // Route pour l'explorer
 		.or(get_pubkey)

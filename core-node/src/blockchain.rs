@@ -22,6 +22,9 @@ pub const MAX_FORCES_PER_BLOCK: usize = 64; // inclusions forcées par L2 et par
 //        FORCE_DELAY < L2_FREEZE : le séquenceur ne peut pas attendre le gel ordinaire pour échapper à un forçage.
 const _: () = assert!(UNPEG_DELAY_BLOCKS <= FORCE_DELAY_BLOCKS && FORCE_DELAY_BLOCKS < L2_FREEZE_BLOCKS);
 const _: () = assert!(MAX_FORCES_PER_BLOCK <= crate::transaction::MAX_FORCED_PER_ANCHOR);
+pub const DEPOSIT_DELAY_BLOCKS: u64 = 15; // 720 Prod (1 jour) : délai du séquenceur pour créditer un dépôt L1 → L2, sinon le L2 gèle
+// 4c : DEPOSIT_DELAY < L2_FREEZE : un séquenceur qui fige l1_height ne peut pas attendre le gel ordinaire pour retenir un dépôt.
+const _: () = assert!(DEPOSIT_DELAY_BLOCKS < L2_FREEZE_BLOCKS);
 const EXPECTED_BLOCK_TIME: u64 = 120;    // 2 mins (120 s)
 const INITIAL_REWARD: u64 = 15 * FLAME; // 15 Watts
 const TAIL_EMISSION: u64 = 600_000_000; // 0.6 Watts
@@ -205,6 +208,7 @@ impl Blockchain {
             blockchain.rebuild_spent_cache();
             blockchain.recalculate_target_from_scratch();
             blockchain.rebuild_header_index_if_missing(); // 3c-4b-2 : base d'avant l'index
+            blockchain.sync_l2_journal();                 // I-1 : le journal L2 rattrape la chaîne (AVANT toute bascule qui le modifie)
             blockchain.recover_interrupted_switch();      // 3c-4c : bascule coupée par un arrêt brutal ?
         }
 
@@ -291,20 +295,17 @@ impl Blockchain {
 	// Une caution sort quand elle est dépensée : par SON unstake, ou saisie par une contestation prouvée.
 	pub fn active_stakes(&self, l2_name: &str) -> std::collections::HashMap<String, (String, u64)> {
 		let mut stakes = std::collections::HashMap::new();
-		for i in 0..=self.current_height {
-			let Some(b) = self.get_block_by_height(i) else { continue };
-			for past_tx in &b.transactions {
-				match &past_tx.tx_type {
-					TransactionType::L2Stake { l2_name: name, sequencer_pubkey } if name == l2_name => {
-						if let Some(o) = past_tx.outputs.iter().find(|o| o.stealth_address.starts_with("L2_STAKE_")) {
-							stakes.insert(o.kyber_capsule.clone(), (sequencer_pubkey.clone(), o.amount));
-						}
+		for (_, past_tx) in self.l2_journal(l2_name) { // I-5 : les TX de CE L2, dans l'ordre de la chaîne
+			match &past_tx.tx_type {
+				TransactionType::L2Stake { l2_name: name, sequencer_pubkey } if name == l2_name => {
+					if let Some(o) = past_tx.outputs.iter().find(|o| o.stealth_address.starts_with("L2_STAKE_")) {
+						stakes.insert(o.kyber_capsule.clone(), (sequencer_pubkey.clone(), o.amount));
 					}
-					TransactionType::L2Unstake { l2_name: name } | TransactionType::L2Challenge { l2_name: name, .. } if name == l2_name => {
-						for input in &past_tx.inputs { stakes.remove(&input.utxo_id); }
-					}
-					_ => {}
 				}
+				TransactionType::L2Unstake { l2_name: name } | TransactionType::L2Challenge { l2_name: name, .. } if name == l2_name => {
+					for input in &past_tx.inputs { stakes.remove(&input.utxo_id); }
+				}
+				_ => {}
 			}
 		}
 		stakes
@@ -322,19 +323,16 @@ impl Blockchain {
 	// ayant un jour cautionné ce L2 (déterministe, ne dépend pas du VRF du moment).
 	pub fn anchor_signer(&self, l2_name: &str, l2_height: u64) -> Option<String> {
 		let (mut roots, mut found) = (Vec::new(), None);
-		for i in 0..=self.current_height {
-			let Some(b) = self.get_block_by_height(i) else { continue };
-			for tx in &b.transactions {
-				match &tx.tx_type {
-					TransactionType::L2Stake { l2_name: n, sequencer_pubkey } if n == l2_name => roots.push(sequencer_pubkey.clone()),
-					TransactionType::L2Anchor { l2_name: n, l2_height: h, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, sequencer_signature, unpeg, forced, .. }
-						if n == l2_name && *h == l2_height => {
-						let withdrawals = &tx.outputs[..(*unpeg as usize).min(tx.outputs.len())];
-						let msg = crate::transaction::anchor_message(n, *h, prev_root, state_root, *l1_height, *l2_total, utxo_root, trace_root, withdrawals, forced);
-						found = Some((msg, sequencer_signature.clone()));
-					}
-					_ => {}
+		for (_, tx) in self.l2_journal(l2_name) { // I-2 : les TX de CE L2, dans l'ordre de la chaîne
+			match &tx.tx_type {
+				TransactionType::L2Stake { l2_name: n, sequencer_pubkey } if n == l2_name => roots.push(sequencer_pubkey.clone()),
+				TransactionType::L2Anchor { l2_name: n, l2_height: h, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, sequencer_signature, unpeg, forced, .. }
+					if n == l2_name && *h == l2_height => {
+					let withdrawals = &tx.outputs[..(*unpeg as usize).min(tx.outputs.len())];
+					let msg = crate::transaction::anchor_message(n, *h, prev_root, state_root, *l1_height, *l2_total, utxo_root, trace_root, withdrawals, forced);
+					found = Some((msg, sequencer_signature.clone()));
 				}
+				_ => {}
 			}
 		}
 		let (msg, sig) = found?;
@@ -345,16 +343,13 @@ impl Blockchain {
 	// Bloc du DERNIER ancrage de ce L2 signé par la racine R (None : R n'a jamais ancré ce L2)
 	pub fn last_anchor_block_by(&self, l2_name: &str, root: &[u8; 32]) -> Option<u64> {
 		let mut last = None;
-		for i in 0..=self.current_height {
-			let Some(b) = self.get_block_by_height(i) else { continue };
-			for tx in &b.transactions {
-				if let TransactionType::L2Anchor { l2_name: n, l2_height, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, sequencer_signature, unpeg, forced, .. } = &tx.tx_type {
-					if n != l2_name { continue; }
-					let withdrawals = &tx.outputs[..(*unpeg as usize).min(tx.outputs.len())];
-					let msg = crate::transaction::anchor_message(n, *l2_height, prev_root, state_root, *l1_height, *l2_total, utxo_root, trace_root, withdrawals, forced);
-					let signed = serde_json::from_str::<wots::HyperSignature>(sequencer_signature).map_or(false, |sig| sig.verify(&msg, root));
-					if signed { last = Some(i); }
-				}
+		for (i, tx) in self.l2_journal(l2_name) { // I-2 : i = hauteur du bloc de la TX
+			if let TransactionType::L2Anchor { l2_name: n, l2_height, prev_root, state_root, l1_height, l2_total, utxo_root, trace_root, sequencer_signature, unpeg, forced, .. } = &tx.tx_type {
+				if n != l2_name { continue; }
+				let withdrawals = &tx.outputs[..(*unpeg as usize).min(tx.outputs.len())];
+				let msg = crate::transaction::anchor_message(n, *l2_height, prev_root, state_root, *l1_height, *l2_total, utxo_root, trace_root, withdrawals, forced);
+				let signed = serde_json::from_str::<wots::HyperSignature>(sequencer_signature).map_or(false, |sig| sig.verify(&msg, root));
+				if signed { last = Some(i); }
 			}
 		}
 		last
@@ -377,12 +372,9 @@ impl Blockchain {
 	// Aucun ancrage : (0, L2_GENESIS_ROOT, 0, 0)
 	pub fn last_anchor(&self, l2_name: &str) -> (u64, String, u64, u64) {
 		let voided = self.voided_anchors(l2_name);
-		for i in (0..=self.current_height).rev() {
-			let Some(b) = self.get_block_by_height(i) else { continue };
-			for tx in b.transactions.iter().rev() {
-				if let TransactionType::L2Anchor { l2_name: name, l2_height, state_root, l1_height, l2_total, .. } = &tx.tx_type {
-					if name == l2_name && !voided.contains(l2_height) { return (*l2_height, state_root.clone(), *l1_height, *l2_total); }
-				}
+		for (_, tx) in self.l2_journal(l2_name).iter().rev() { // I-2 : du plus récent au plus ancien
+			if let TransactionType::L2Anchor { l2_name: name, l2_height, state_root, l1_height, l2_total, .. } = &tx.tx_type {
+				if name == l2_name && !voided.contains(l2_height) { return (*l2_height, state_root.clone(), *l1_height, *l2_total); }
 			}
 		}
 		(0, crate::transaction::L2_GENESIS_ROOT.to_string(), 0, 0)
@@ -391,12 +383,9 @@ impl Blockchain {
 	// Racine de l'ARGENT du dernier ancrage VALIDE d'un L2 (arbre vide avant le premier ancrage)
 	pub fn last_utxo_root(&self, l2_name: &str) -> crate::l2tree::TreeRoot {
 		let voided = self.voided_anchors(l2_name);
-		for i in (0..=self.current_height).rev() {
-			let Some(b) = self.get_block_by_height(i) else { continue };
-			for tx in b.transactions.iter().rev() {
-				if let TransactionType::L2Anchor { l2_name: name, l2_height, utxo_root, .. } = &tx.tx_type {
-					if name == l2_name && !voided.contains(l2_height) { return utxo_root.clone(); }
-				}
+		for (_, tx) in self.l2_journal(l2_name).iter().rev() { // I-2 : du plus récent au plus ancien
+			if let TransactionType::L2Anchor { l2_name: name, l2_height, utxo_root, .. } = &tx.tx_type {
+				if name == l2_name && !voided.contains(l2_height) { return utxo_root.clone(); }
 			}
 		}
 		crate::l2tree::L2Tree::new().root()
@@ -406,12 +395,9 @@ impl Blockchain {
 	// (L2, numéro) désigne un seul ancrage, et ses identifiants UNPEG_ restent uniques.
 	pub fn next_anchor_height(&self, l2_name: &str) -> u64 {
 		let mut max = 0;
-		for i in 0..=self.current_height {
-			let Some(b) = self.get_block_by_height(i) else { continue };
-			for tx in &b.transactions {
-				if let TransactionType::L2Anchor { l2_name: name, l2_height, .. } = &tx.tx_type {
-					if name == l2_name { max = max.max(*l2_height); }
-				}
+		for (_, tx) in self.l2_journal(l2_name) { // I-2 : les TX de CE L2
+			if let TransactionType::L2Anchor { l2_name: name, l2_height, .. } = &tx.tx_type {
+				if name == l2_name { max = max.max(*l2_height); }
 			}
 		}
 		max + 1
@@ -422,24 +408,21 @@ impl Blockchain {
 		let official_bridge_address = format!("BRIDGE_L2_{}", l2_name);
 		let voided = self.voided_anchors(l2_name); // retraits annulés : jamais payés, l'argent reste au pont
 		let (mut deposits, mut withdrawn) = (0u64, 0u64);
-		for i in 0..=self.current_height {
-			let Some(b) = self.get_block_by_height(i) else { continue };
-			for tx in &b.transactions {
-				match &tx.tx_type {
-					TransactionType::L2BridgeLock { l2_target_name, .. } if l2_target_name == l2_name && i <= up_to => {
-						if let Some(o) = tx.outputs.first() {
-							if o.stealth_address == official_bridge_address { deposits = deposits.saturating_add(o.amount); }
-						}
+		for (i, tx) in self.l2_journal(l2_name) { // I-3 : i = hauteur du bloc de la TX
+			match &tx.tx_type {
+				TransactionType::L2BridgeLock { l2_target_name, .. } if l2_target_name == l2_name && i <= up_to => {
+					if let Some(o) = tx.outputs.first() {
+						if o.stealth_address == official_bridge_address { deposits = deposits.saturating_add(o.amount); }
 					}
-					TransactionType::L2Anchor { l2_name: name, l2_height, unpeg, .. } if name == l2_name && !voided.contains(l2_height) => {
-						for o in tx.outputs.iter().take(*unpeg as usize) { withdrawn = withdrawn.saturating_add(o.amount); }
-					}
-					// 4a-2 : une sortie de secours paie sa sortie ET ses frais avec la réserve du pont
-					TransactionType::L2Exit { l2_name: name, .. } if name == l2_name => {
-						withdrawn = withdrawn.saturating_add(tx.outputs.iter().fold(tx.fee, |acc, o| acc.saturating_add(o.amount)));
-					}
-					_ => {}
 				}
+				TransactionType::L2Anchor { l2_name: name, l2_height, unpeg, .. } if name == l2_name && !voided.contains(l2_height) => {
+					for o in tx.outputs.iter().take(*unpeg as usize) { withdrawn = withdrawn.saturating_add(o.amount); }
+				}
+				// 4a-2 : une sortie de secours paie sa sortie ET ses frais avec la réserve du pont
+				TransactionType::L2Exit { l2_name: name, .. } if name == l2_name => {
+					withdrawn = withdrawn.saturating_add(tx.outputs.iter().fold(tx.fee, |acc, o| acc.saturating_add(o.amount)));
+				}
+				_ => {}
 			}
 		}
 		deposits.saturating_sub(withdrawn)
@@ -450,20 +433,17 @@ impl Blockchain {
 	pub fn l2_deposits(&self, l2_name: &str, up_to: u64) -> Vec<TransactionOutput> {
 		let official_bridge_address = format!("BRIDGE_L2_{}", l2_name);
 		let mut deposits = Vec::new();
-		for i in 0..=self.current_height.min(up_to) {
-			let Some(b) = self.get_block_by_height(i) else { continue };
-			for tx in &b.transactions {
-				let TransactionType::L2BridgeLock { l2_target_name, l2_receiver_pubkey } = &tx.tx_type else { continue };
-				let Some(o) = tx.outputs.first() else { continue };
-				if l2_target_name == l2_name && o.stealth_address == official_bridge_address {
-					let k = deposits.len() as u64;
-					deposits.push(TransactionOutput {
-						stealth_address: l2_receiver_pubkey.clone(),
-						kyber_capsule: crate::l2trace::deposit_id(l2_name, k),
-						aes_vault: String::new(),
-						amount: o.amount,
-					});
-				}
+		for (_, tx) in self.l2_journal(l2_name).into_iter().take_while(|(i, _)| *i <= up_to) { // I-3 : jusqu'au bloc up_to inclus
+			let TransactionType::L2BridgeLock { l2_target_name, l2_receiver_pubkey } = &tx.tx_type else { continue };
+			let Some(o) = tx.outputs.first() else { continue };
+			if l2_target_name == l2_name && o.stealth_address == official_bridge_address {
+				let k = deposits.len() as u64;
+				deposits.push(TransactionOutput {
+					stealth_address: l2_receiver_pubkey.clone(),
+					kyber_capsule: crate::l2trace::deposit_id(l2_name, k),
+					aes_vault: String::new(),
+					amount: o.amount,
+				});
 			}
 		}
 		deposits
@@ -474,29 +454,26 @@ impl Blockchain {
 	pub fn anchor_view(&self, l2_name: &str, l2_height: u64) -> Option<(u64, crate::l2fraud::AnchorView)> {
 		let voided = self.voided_anchors(l2_name);
 		let mut prev: Option<(crate::l2tree::TreeRoot, u64)> = None; // (utxo_root, l1_height) du dernier ancrage VALIDE en dessous
-		for i in 0..=self.current_height {
-			let Some(b) = self.get_block_by_height(i) else { continue };
-			for tx in &b.transactions {
-				let TransactionType::L2Anchor { l2_name: name, l2_height: h, l1_height, utxo_root, trace_root, unpeg, .. } = &tx.tx_type else { continue };
-				if name != l2_name { continue; }
-				if *h < l2_height {
-					if !voided.contains(h) { prev = Some((utxo_root.clone(), *l1_height)); }
-					continue;
-				}
-				if *h > l2_height { return None; }
-				let (prev_utxo_root, prev_deposits) = match &prev {
-					Some((r, l1)) => (r.clone(), self.l2_deposits(l2_name, *l1).len() as u64),
-					None => (crate::l2tree::L2Tree::new().root(), 0),
-				};
-				return Some((i, crate::l2fraud::AnchorView {
-					utxo_root: utxo_root.clone(),
-					trace_root: trace_root.clone(),
-					prev_utxo_root,
-					prev_deposits,
-					deposit_count: self.l2_deposits(l2_name, *l1_height).len() as u64,
-					withdrawals: tx.outputs.iter().take(*unpeg as usize).cloned().collect(),
-				}));
+		for (i, tx) in self.l2_journal(l2_name) { // I-2 : i = hauteur du bloc de la TX
+			let TransactionType::L2Anchor { l2_name: name, l2_height: h, l1_height, utxo_root, trace_root, unpeg, .. } = &tx.tx_type else { continue };
+			if name != l2_name { continue; }
+			if *h < l2_height {
+				if !voided.contains(h) { prev = Some((utxo_root.clone(), *l1_height)); }
+				continue;
 			}
+			if *h > l2_height { return None; }
+			let (prev_utxo_root, prev_deposits) = match &prev {
+				Some((r, l1)) => (r.clone(), self.l2_deposits(l2_name, *l1).len() as u64),
+				None => (crate::l2tree::L2Tree::new().root(), 0),
+			};
+			return Some((i, crate::l2fraud::AnchorView {
+				utxo_root: utxo_root.clone(),
+				trace_root: trace_root.clone(),
+				prev_utxo_root,
+				prev_deposits,
+				deposit_count: self.l2_deposits(l2_name, *l1_height).len() as u64,
+				withdrawals: tx.outputs.iter().take(*unpeg as usize).cloned().collect(),
+			}));
 		}
 		None
 	}
@@ -504,29 +481,44 @@ impl Blockchain {
 		// Ancrages d'un L2 annulés : celui qu'une contestation a condamné ET tous ceux déjà construits par-dessus.
 	// Seules des contestations PROUVÉES entrent dans la chaîne : leur présence suffit.
 	pub fn voided_anchors(&self, l2_name: &str) -> HashSet<u64> {
-		self.voided().into_keys().filter(|(n, _)| n == l2_name).map(|(_, h)| h).collect()
+		self.voided_in(l2_name).into_keys().collect() // I-2 : lu dans le journal de CE L2 seulement
 	}
 
 	// Tous les ancrages annulés, tous L2 confondus : (L2, numéro) → identifiants de ses retraits UNPEG_.
 	// Les ancrages d'un bloc sont comptés AVANT ses contestations : validés sans elles, ils prolongent l'ancrage condamné.
 	fn voided(&self) -> std::collections::HashMap<(String, u64), Vec<String>> {
+		// I-2 : une contestation n'annule que des ancrages de SON L2 : chaque L2 se juge dans son propre journal
+		let mut voided = std::collections::HashMap::new();
+		for name in self.l2_names() {
+			for (h, ids) in self.voided_in(&name) { voided.insert((name.clone(), h), ids); }
+		}
+		voided
+	}
+
+	// I-2 : les ancrages annulés d'UN L2 (numéro → identifiants de ses retraits UNPEG_), même règle qu'avant,
+	// lue dans son journal : les TX d'un même bloc s'y suivent, ses ancrages sont comptés AVANT ses contestations.
+	fn voided_in(&self, l2_name: &str) -> std::collections::HashMap<u64, Vec<String>> {
+		let journal = self.l2_journal(l2_name);
 		let mut seen: Vec<((String, u64), Vec<String>)> = Vec::new();
 		let mut voided = std::collections::HashMap::new();
-		for i in 0..=self.current_height {
-			let Some(b) = self.get_block_by_height(i) else { continue };
-			for tx in &b.transactions {
+		let mut start = 0;
+		while start < journal.len() {
+			let i = journal[start].0;
+			let end = start + journal[start..].iter().take_while(|(h, _)| *h == i).count(); // les TX du bloc i
+			for (_, tx) in &journal[start..end] {
 				if let TransactionType::L2Anchor { l2_name, l2_height, unpeg, .. } = &tx.tx_type {
 					let ids = tx.outputs.iter().take(*unpeg as usize).map(|o| o.kyber_capsule.clone()).collect();
 					seen.push(((l2_name.clone(), *l2_height), ids));
 				}
 			}
-			for tx in &b.transactions {
+			for (_, tx) in &journal[start..end] {
 				if let TransactionType::L2Challenge { l2_name, l2_height, .. } = &tx.tx_type {
 					for (key, ids) in &seen {
-						if &key.0 == l2_name && key.1 >= *l2_height { voided.insert(key.clone(), ids.clone()); }
+						if &key.0 == l2_name && key.1 >= *l2_height { voided.insert(key.1, ids.clone()); }
 					}
 				}
 			}
+			start = end;
 		}
 		voided
 	}
@@ -539,20 +531,28 @@ impl Blockchain {
 		let voided = self.voided_anchors(l2_name);
 		let bridge = format!("BRIDGE_L2_{}", l2_name);
 		let (mut last_anchor, mut first_deposit) = (None, None);
-		for i in 0..=self.current_height {
-			let Some(b) = self.get_block_by_height(i) else { continue };
-			for tx in &b.transactions {
-				match &tx.tx_type {
-					TransactionType::L2Anchor { l2_name: n, l2_height, .. } if n == l2_name && !voided.contains(l2_height) => last_anchor = Some(i),
-					TransactionType::L2BridgeLock { l2_target_name, .. } if l2_target_name == l2_name && first_deposit.is_none()
-						&& tx.outputs.first().map_or(false, |o| o.stealth_address == bridge) => first_deposit = Some(i),
-					_ => {}
+		let (mut covered_l1, mut deposits_at) = (None, Vec::new()); // 4c : l1_height du dernier ancrage VALIDE, blocs des dépôts
+		for (i, tx) in self.l2_journal(l2_name) { // I-4 : i = hauteur du bloc de la TX
+			match &tx.tx_type {
+				TransactionType::L2Anchor { l2_name: n, l2_height, l1_height, .. } if n == l2_name && !voided.contains(l2_height) => {
+					last_anchor = Some(i);
+					covered_l1 = Some(*l1_height);
 				}
+				TransactionType::L2BridgeLock { l2_target_name, .. } if l2_target_name == l2_name
+					&& tx.outputs.first().map_or(false, |o| o.stealth_address == bridge) => {
+					if first_deposit.is_none() { first_deposit = Some(i); }
+					deposits_at.push(i);
+				}
+				_ => {}
 			}
 		}
 		let silent = last_anchor.or(first_deposit).map_or(false, |since| next_height >= since + L2_FREEZE_BLOCKS);
+		// 4c : le plus ancien dépôt que le dernier ancrage VALIDE ne couvre pas (gravé après son l1_height) doit être crédité
+		//      par un ancrage d'un bloc ≤ d + DEPOSIT_DELAY_BLOCKS : un séquenceur qui fige l1_height fait geler son L2.
+		let deposit_due = deposits_at.into_iter().find(|d| covered_l1.map_or(true, |l1| *d > l1))
+			.map_or(false, |d| next_height > d + DEPOSIT_DELAY_BLOCKS);
 		// 4b-2 : une inclusion forcée gravée au bloc f doit être satisfaite par un ancrage valide d'un bloc ≤ f + FORCE_DELAY_BLOCKS
-		silent || self.pending_forces(l2_name).iter().any(|(at, _, _)| next_height > at + FORCE_DELAY_BLOCKS)
+		silent || deposit_due || self.pending_forces(l2_name).iter().any(|(at, _, _)| next_height > at + FORCE_DELAY_BLOCKS)
 	}
 
 	// 4b-2 : les inclusions forcées d'un L2 encore EN ATTENTE : gravées, leur ancrage de référence non annulé (sinon leurs
@@ -561,20 +561,17 @@ impl Blockchain {
 	pub fn pending_forces(&self, l2_name: &str) -> Vec<(u64, String, Vec<String>)> {
 		let voided = self.voided_anchors(l2_name);
 		let (mut forces, mut satisfied) = (Vec::new(), HashSet::new());
-		for i in 0..=self.current_height {
-			let Some(b) = self.get_block_by_height(i) else { continue };
-			for tx in &b.transactions {
-				match &tx.tx_type {
-					TransactionType::L2Anchor { l2_name: n, l2_height, forced, .. } if n == l2_name && !voided.contains(l2_height) => {
-						satisfied.extend(forced.iter().cloned());
-					}
-					TransactionType::L2ForceTx { l2_name: n, l2_height, tx: inner, .. } if n == l2_name && !voided.contains(l2_height) => {
-						if let Ok(t) = bincode::deserialize::<Transaction>(inner) {
-							forces.push((i, hex::encode(t.hash_data()), t.inputs.iter().map(|x| x.utxo_id.clone()).collect()));
-						}
-					}
-					_ => {}
+		for (i, tx) in self.l2_journal(l2_name) { // I-4 : i = hauteur du bloc de la TX
+			match &tx.tx_type {
+				TransactionType::L2Anchor { l2_name: n, l2_height, forced, .. } if n == l2_name && !voided.contains(l2_height) => {
+					satisfied.extend(forced.iter().cloned());
 				}
+				TransactionType::L2ForceTx { l2_name: n, l2_height, tx: inner, .. } if n == l2_name && !voided.contains(l2_height) => {
+					if let Ok(t) = bincode::deserialize::<Transaction>(inner) {
+						forces.push((i, hex::encode(t.hash_data()), t.inputs.iter().map(|x| x.utxo_id.clone()).collect()));
+					}
+				}
+				_ => {}
 			}
 		}
 		forces.retain(|(_, h, _)| !satisfied.contains(h));
@@ -611,21 +608,24 @@ impl Blockchain {
 		// L'ancrage visé (valide), et les entrées dépensées par les ancrages valides qui l'ont suivi
 		let voided = self.voided_anchors(l2_name);
 		let (mut root, mut spent_after) = (None, HashSet::new());
-		for i in 0..=self.current_height {
-			let Some(b) = self.get_block_by_height(i) else { continue };
-			for t in &b.transactions {
-				let TransactionType::L2Anchor { l2_name: n, l2_height: h, utxo_root, trace_root, steps, .. } = &t.tx_type else { continue };
-				if n != l2_name || voided.contains(h) { continue; }
-				if h == l2_height { root = Some(utxo_root.clone()); }
-				if *h <= *l2_height || !with_data { continue; }
-				let elague = || format!("❌ INCLUSION FORCÉE : les étapes de '{}' #{} sont élaguées : visez un ancrage plus récent.", l2_name, h);
-				let published: Vec<crate::l2trace::Step> = if trace_root.len == 0 { Vec::new() } else {
-					bincode::deserialize(steps).map_err(|_| elague())?
-				};
-				if published.len() as u64 != trace_root.len { return Err(elague()); }
-				for s in &published {
-					if let crate::l2trace::StepKind::Tx(st) = &s.kind { spent_after.extend(st.inputs.iter().map(|x| x.utxo_id.clone())); }
-				}
+		for (i, t) in self.l2_journal(l2_name) { // I-4 : i = hauteur du bloc de la TX
+			let TransactionType::L2Anchor { l2_name: n, l2_height: h, utxo_root, trace_root, .. } = &t.tx_type else { continue };
+			if n != l2_name || voided.contains(h) { continue; }
+			if h == l2_height { root = Some(utxo_root.clone()); }
+			if *h <= *l2_height || !with_data { continue; }
+			let elague = || format!("❌ INCLUSION FORCÉE : les étapes de '{}' #{} sont élaguées : visez un ancrage plus récent.", l2_name, h);
+			// I-4 : le journal ne garde pas les étapes : on les relit dans LE bloc de cet ancrage (un seul ancrage par L2 et par bloc).
+			//       Bloc élagué ou absent : étapes vides, même refus qu'avant.
+			let steps = self.get_block_by_height(i).and_then(|b| b.transactions.into_iter().find_map(|bt| match bt.tx_type {
+				TransactionType::L2Anchor { l2_name: bn, l2_height: bh, steps, .. } if bn == *l2_name && bh == *h => Some(steps),
+				_ => None,
+			})).unwrap_or_default();
+			let published: Vec<crate::l2trace::Step> = if trace_root.len == 0 { Vec::new() } else {
+				bincode::deserialize(&steps).map_err(|_| elague())?
+			};
+			if published.len() as u64 != trace_root.len { return Err(elague()); }
+			for s in &published {
+				if let crate::l2trace::StepKind::Tx(st) = &s.kind { spent_after.extend(st.inputs.iter().map(|x| x.utxo_id.clone())); }
 			}
 		}
 		let root = root.ok_or_else(|| format!("❌ INCLUSION FORCÉE : aucun ancrage valide '{}' #{}.", l2_name, l2_height))?;
@@ -709,8 +709,7 @@ impl Blockchain {
 
 		// 1. L'engagement est gravé AVANT la révélation
 		let c = crate::l2fraud::commitment(&proof, reporter);
-		let committed = (0..=self.current_height).any(|i| self.get_block_by_height(i).map_or(false, |b| b.transactions.iter()
-			.any(|t| matches!(&t.tx_type, TransactionType::L2ChallengeCommit { commitment } if *commitment == c))));
+		let committed = self.l2_committed(&c); // I-6 : lu directement dans le journal ('~' ‖ engagement), sans relire les blocs
 		if !committed {
 			return Err("❌ CONTESTATION : aucun engagement gravé pour cette preuve et ce dénonciateur.".into());
 		}
@@ -918,14 +917,11 @@ impl Blockchain {
 		let expected_addr = format!("L2_STAKE_{}", signer);
 		// 1. La caution existe, pour ce L2 et cette clé de retrait : on en lit la racine R du séquenceur
 		let mut root = None;
-		for i in 0..=self.current_height {
-			let Some(b) = self.get_block_by_height(i) else { continue };
-			for past_tx in &b.transactions {
-				if let TransactionType::L2Stake { l2_name: staked_name, sequencer_pubkey } = &past_tx.tx_type {
-					if staked_name == l2_name
-						&& past_tx.outputs.iter().any(|o| &o.kyber_capsule == lock_id && o.stealth_address == expected_addr) {
-						root = crate::transaction::decode32(sequencer_pubkey);
-					}
+		for (_, past_tx) in self.l2_journal(l2_name) { // I-5 : les cautions de CE L2
+			if let TransactionType::L2Stake { l2_name: staked_name, sequencer_pubkey } = &past_tx.tx_type {
+				if staked_name == l2_name
+					&& past_tx.outputs.iter().any(|o| &o.kyber_capsule == lock_id && o.stealth_address == expected_addr) {
+					root = crate::transaction::decode32(sequencer_pubkey);
 				}
 			}
 		}
@@ -1015,7 +1011,10 @@ impl Blockchain {
         let key = block.header.index.to_be_bytes();
         let value = bincode::serialize(block).map_err(|e| WattError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?;
         
+        // I-1 : une hauteur réécrite sans troncature (bloc rejoué) : les entrées de l'ancien bloc quittent d'abord le journal
+        if let Some(old) = self.get_block_by_height(block.header.index) { self.unindex_l2_block(&old); }
         self.db.insert(&key, value).map_err(|e| WattError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())))?;
+        self.index_l2_block(block).map_err(|e| WattError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?; // I-1 : ses TX L2 entrent dans le journal
         self.prune_l2_data(block.header.index); // 3c-3 : le bloc qui sort de la rétention perd ses étapes
         self.index_header(&block.header);       // 3c-4b-2 : son en-tête entre dans l'index (avec le travail cumulé)
         self.set_hash_at(block.header.index, &block.header.hash); // 3c-4b-3a : hauteur → hash de la chaîne active
@@ -1051,6 +1050,127 @@ impl Blockchain {
         if let (Ok(tree), Ok(v)) = (self.db.open_tree("headers"), bincode::serialize(&entry)) {
             let _ = tree.insert(h.hash.as_bytes(), v);
         }
+    }
+
+    // ==========================================
+    // I-1 : JOURNAL L2 (arbre "l2_journal"). Donnée DÉRIVÉE des blocs, jamais du consensus : il se recalcule toujours.
+    //   nom ‖ 0x00 ‖ hauteur ‖ position  → la TX L2 allégée (sans étapes, sans signatures de propriété)
+    //   '~' ‖ engagement ‖ 0x00 ‖ hauteur → (vide) : un engagement de contestation gravé
+    //   "#tip"                            → (hauteur, hash) du dernier bloc indexé : absent ou incohérent = à reconstruire
+    // Les fonctions L2 y lisent les TX d'UN L2, dans l'ordre de la chaîne, au lieu de relire tous les blocs.
+    // ==========================================
+    const L2_JOURNAL_TIP: &'static [u8] = b"#tip";
+
+    /// Le nom du L2 d'une TX (None : pas une TX L2 nommée)
+    fn l2_name_of(tx: &Transaction) -> Option<&str> {
+        match &tx.tx_type {
+            TransactionType::L2Stake { l2_name, .. } | TransactionType::L2Unstake { l2_name } | TransactionType::L2Anchor { l2_name, .. }
+            | TransactionType::L2Challenge { l2_name, .. } | TransactionType::L2Exit { l2_name, .. }
+            | TransactionType::L2ForceTx { l2_name, .. } => Some(l2_name),
+            TransactionType::L2BridgeLock { l2_target_name, .. } => Some(l2_target_name),
+            _ => None,
+        }
+    }
+
+    /// Les entrées du journal d'un bloc (clé, valeur) : une seule définition pour l'écriture ET le retrait
+    fn l2_journal_entries(block: &Block) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let h = block.header.index.to_be_bytes();
+        let mut out = Vec::new();
+        for (pos, tx) in block.transactions.iter().enumerate() {
+            if let TransactionType::L2ChallengeCommit { commitment } = &tx.tx_type {
+                let mut k = vec![b'~'];
+                k.extend_from_slice(commitment.as_bytes());
+                k.push(0);
+                k.extend_from_slice(&h);
+                out.push((k, Vec::new()));
+                continue;
+            }
+            let Some(name) = Self::l2_name_of(tx) else { continue };
+            let mut k = name.as_bytes().to_vec();
+            k.push(0);
+            k.extend_from_slice(&h);
+            k.extend_from_slice(&(pos as u32).to_be_bytes());
+            // Allégée : les étapes restent dans le bloc ; aucune fonction L2 ne relit les signatures de propriété
+            // (la signature du séquenceur, elle, reste : anchor_signer et last_anchor_block_by la vérifient)
+            let mut light = tx.clone();
+            if let TransactionType::L2Anchor { steps, .. } = &mut light.tx_type { *steps = Vec::new(); }
+            for o in light.owners.iter_mut() { o.signature = None; }
+            light.wots_signature = None;
+            out.push((k, bincode::serialize(&light).unwrap_or_default()));
+        }
+        out
+    }
+
+    /// Écrit les entrées d'un bloc, PUIS le repère (un arrêt entre les deux : le bloc est réindexé au démarrage)
+    fn index_l2_block(&self, block: &Block) -> Result<(), String> {
+        let j = self.db.open_tree("l2_journal").map_err(|e| e.to_string())?;
+        for (k, v) in Self::l2_journal_entries(block) { j.insert(k, v).map_err(|e| e.to_string())?; }
+        let tip = bincode::serialize(&(block.header.index, block.header.hash.clone())).map_err(|e| e.to_string())?;
+        j.insert(Self::L2_JOURNAL_TIP, tip).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Retire les entrées d'un bloc (les mêmes clés, déduites du bloc lui-même)
+    fn unindex_l2_block(&self, block: &Block) {
+        if let Ok(j) = self.db.open_tree("l2_journal") {
+            for (k, _) in Self::l2_journal_entries(block) { let _ = j.remove(k); }
+        }
+    }
+
+    /// Au démarrage : repère au sommet → rien ; en retard sur NOTRE chaîne → on comble ;
+    /// absent, au-dessus ou sur un autre bloc (arrêt pendant une bascule, base d'avant le journal) → reconstruction complète.
+    fn sync_l2_journal(&self) {
+        let Ok(j) = self.db.open_tree("l2_journal") else { return };
+        let tip: Option<(u64, String)> = j.get(Self::L2_JOURNAL_TIP).ok().flatten().and_then(|v| bincode::deserialize(&v).ok());
+        let from = match tip {
+            Some((h, hash)) if h <= self.current_height && self.get_block_by_height(h).map_or(false, |b| b.header.hash == hash) => h + 1,
+            _ => { let _ = j.clear(); 0 }
+        };
+        if from > self.current_height { return; }
+        println!("🗂️ [JOURNAL L2] Indexation des blocs {} à {}...", from, self.current_height);
+        for h in from..=self.current_height {
+            if let Some(b) = self.get_block_by_height(h) {
+                if let Err(e) = self.index_l2_block(&b) { println!("⚠️ [JOURNAL L2] bloc {} : {}", h, e); return; }
+            }
+        }
+        let _ = self.db.flush();
+    }
+
+    /// Les TX d'un L2, dans l'ordre de la chaîne (bloc, puis position) : (hauteur du bloc, TX allégée).
+    /// Bornées à current_height : pendant push_block, le bloc qui entre n'est pas encore lu (comme le parcours des blocs).
+    pub fn l2_journal(&self, l2_name: &str) -> Vec<(u64, Transaction)> {
+        let Ok(j) = self.db.open_tree("l2_journal") else { return Vec::new() };
+        let mut prefix = l2_name.as_bytes().to_vec();
+        prefix.push(0);
+        j.scan_prefix(&prefix).filter_map(|r| r.ok()).filter_map(|(k, v)| {
+            let h = u64::from_be_bytes(k.get(prefix.len()..prefix.len() + 8)?.try_into().ok()?);
+            Some((h, bincode::deserialize::<Transaction>(&v).ok()?))
+        }).filter(|(h, _)| *h <= self.current_height).collect()
+    }
+
+    /// I-6 : cet engagement de contestation est-il gravé dans un bloc de NOTRE chaîne (≤ current_height) ?
+    fn l2_committed(&self, commitment: &str) -> bool {
+        let Ok(j) = self.db.open_tree("l2_journal") else { return false };
+        let mut prefix = vec![b'~'];
+        prefix.extend_from_slice(commitment.as_bytes());
+        prefix.push(0);
+        j.scan_prefix(&prefix).keys().filter_map(|r| r.ok()).any(|k| {
+            k.get(prefix.len()..prefix.len() + 8).and_then(|b| <[u8; 8]>::try_from(b).ok())
+                .map_or(false, |b| u64::from_be_bytes(b) <= self.current_height)
+        })
+    }
+
+    /// I-2 : les noms des L2 présents dans le journal (les clés '#' du repère et '~' des engagements ne sont pas des L2)
+    fn l2_names(&self) -> Vec<String> {
+        let Ok(j) = self.db.open_tree("l2_journal") else { return Vec::new() };
+        let mut names: Vec<String> = Vec::new();
+        for k in j.iter().keys().filter_map(|r| r.ok()) {
+            if k.first().map_or(true, |c| *c == b'#' || *c == b'~') { continue; }
+            let Some(end) = k.iter().position(|c| *c == 0) else { continue };
+            let name = String::from_utf8_lossy(&k[..end]).to_string();
+            if names.last() != Some(&name) { names.push(name); }
+        }
+        names
     }
 
     /// Base d'avant 3c-4b-2 (ou index perdu) : on le reconstruit une fois, depuis les blocs
@@ -1210,7 +1330,16 @@ impl Blockchain {
 
     /// Retour à `height` : les blocs au-dessus quittent la chaîne active (cible et dépenses à recalculer par l'appelant)
     fn truncate_to(&mut self, height: u64) {
-        for h in (height + 1)..=self.current_height { let _ = self.db.remove(h.to_be_bytes()); }
+        // I-1 : le repère du journal part d'abord (un arrêt en cours de route : journal reconstruit au démarrage),
+        //       chaque bloc retiré emporte ses entrées, puis le repère revient sur le nouveau sommet
+        if let Ok(j) = self.db.open_tree("l2_journal") { let _ = j.remove(Self::L2_JOURNAL_TIP); }
+        for h in (height + 1)..=self.current_height {
+            if let Some(b) = self.get_block_by_height(h) { self.unindex_l2_block(&b); }
+            let _ = self.db.remove(h.to_be_bytes());
+        }
+        if let (Ok(j), Some(b)) = (self.db.open_tree("l2_journal"), self.get_block_by_height(height)) {
+            if let Ok(tip) = bincode::serialize(&(height, b.header.hash)) { let _ = j.insert(Self::L2_JOURNAL_TIP, tip); }
+        }
         let _ = self.db.flush();
         self.current_height = height;
     }
@@ -2507,6 +2636,8 @@ impl Blockchain {
 				}
 				
 				println!("🌉 [BRIDGE L2] {} Flames verrouillés publiquement pour le réseau {}", bridge_amount, l2_target_name);
+				// 4c : l'échéance du dépôt
+				println!("📥 [DÉPÔT EN ATTENTE] '{}' : le séquenceur a {} blocs pour le créditer, sinon le L2 gèle.", l2_target_name, DEPOSIT_DELAY_BLOCKS);
 			}
 			
             if let TransactionType::L2Anchor { l2_name, l2_height, state_root, l2_total, .. } = &tx.tx_type {
@@ -3953,9 +4084,10 @@ mod l2_tests {
             vec![TransactionOutput { stealth_address: "BRIDGE_L2_WNS".into(), kyber_capsule: "depot_0".into(), aes_vault: "5".into(), amount: 5 }]);
 
         // Jamais ancré : le délai part du premier dépôt (bloc 1). Un L2 sans activité n'est jamais gelé.
+        // 4c : ce dépôt jamais crédité gèle le L2 dès son échéance (DEPOSIT_DELAY_BLOCKS < L2_FREEZE_BLOCKS)
         chain.push_block(&block(1, vec![lock.clone()])).unwrap();
-        assert!(!chain.l2_frozen("WNS", L2_FREEZE_BLOCKS));
-        assert!(chain.l2_frozen("WNS", 1 + L2_FREEZE_BLOCKS));
+        assert!(!chain.l2_frozen("WNS", 1 + DEPOSIT_DELAY_BLOCKS));
+        assert!(chain.l2_frozen("WNS", 2 + DEPOSIT_DELAY_BLOCKS));
         assert!(!chain.l2_frozen("AUTRE", u64::MAX / 2));
 
         // Un ancrage valide (bloc 2) relance le délai
@@ -4032,6 +4164,91 @@ mod l2_tests {
         // Payée : la réserve baisse de la sortie ET des frais
         chain.push_block(&block(next, vec![a])).unwrap();
         assert_eq!(chain.bridge_reserve("WNS", chain.current_height), 57_000);
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn depot_censure_gele_le_l2() {
+        let path = std::env::temp_dir().join(format!("wattcoin_depot_censure_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let mut moi = wots::HyperKeys::new(&[3u8; 32], 0);
+        let r = hex::encode(moi.root());
+        let depot = |montant: u64| tx(TransactionType::L2BridgeLock { l2_target_name: "WNS".into(), l2_receiver_pubkey: format!("kyber.{}", r) }, vec![],
+            vec![TransactionOutput { stealth_address: "BRIDGE_L2_WNS".into(), kyber_capsule: format!("lock_{}", montant), aes_vault: montant.to_string(), amount: montant }]);
+        let mut seq = wots::HyperKeys::new(&[9u8; 32], 0);
+        let genesis = crate::transaction::L2_GENESIS_ROOT;
+
+        // Honnête : dépôt #0 au bloc 1, crédité par l'ancrage du bloc 2 (l1_height = 1) : aucune échéance, aucun gel
+        chain.push_block(&block(1, vec![depot(5)])).unwrap();
+        chain.push_block(&block(2, vec![anchor(&mut seq, 0, 1, genesis, "etat_1", 1, 5, &L2Tree::new().root(), &trace_root(&[]), vec![])])).unwrap();
+        assert!(!chain.l2_frozen("WNS", 2 + DEPOSIT_DELAY_BLOCKS));
+
+        // Censure : dépôt #1 au bloc 3, l'ancrage du bloc 4 garde l1_height = 2 (le séquenceur ancre, mais ne le crédite pas)
+        chain.push_block(&block(3, vec![depot(7)])).unwrap();
+        chain.push_block(&block(4, vec![anchor(&mut seq, 1, 2, "etat_1", "etat_2", 2, 5, &L2Tree::new().root(), &trace_root(&[]), vec![])])).unwrap();
+        assert!(!chain.l2_frozen("WNS", 3 + DEPOSIT_DELAY_BLOCKS));
+        assert!(chain.l2_frozen("WNS", 4 + DEPOSIT_DELAY_BLOCKS));     // échéance dépassée : gel, bien avant le gel ordinaire
+
+        // Le déposant récupère son dépôt sur le L1 par la sortie de secours (son numéro de dépôt), sans séquenceur
+        let sortie_1 = sortie(&mut moi, 0, None, 1, 5, 2);
+        assert!(chain.check_exit_tx(&sortie_1, 5).unwrap_err().contains("pas gelé")); // avant l'échéance : le séquenceur a la main
+        for i in 5..=(3 + DEPOSIT_DELAY_BLOCKS) { chain.push_block(&block(i, vec![])).unwrap(); }
+        let next = chain.current_height + 1;
+        assert!(chain.l2_frozen("WNS", next));
+        assert!(chain.check_exit_tx(&sortie_1, next).is_ok());                                 // dépôt censuré : rendu
+        assert!(chain.check_exit_tx(&sortie(&mut moi, 1, None, 0, 3, 2), next).is_err());     // dépôt #0 : déjà crédité, il sort par l'arbre
+        assert!(chain.check_deposit_tx(&depot(9), next).unwrap_err().contains("gelé"));       // et plus aucun dépôt
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn journal_l2_suit_la_chaine() {
+        let path = std::env::temp_dir().join(format!("wattcoin_journal_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let depot = |l2: &str| tx(TransactionType::L2BridgeLock { l2_target_name: l2.into(), l2_receiver_pubkey: "kyber.r".into() }, vec![],
+            vec![TransactionOutput { stealth_address: format!("BRIDGE_L2_{}", l2), kyber_capsule: format!("lock_{}", l2), aes_vault: "5".into(), amount: 5 }]);
+        let engagement = "ab".repeat(64);
+        let commit = tx(TransactionType::L2ChallengeCommit { commitment: engagement.clone() }, vec![], vec![]);
+        let mut seq = wots::HyperKeys::new(&[9u8; 32], 0);
+        let a1 = anchor(&mut seq, 0, 1, crate::transaction::L2_GENESIS_ROOT, "etat_1", 1, 5, &L2Tree::new().root(), &trace_root(&[]), vec![]);
+
+        // Bloc 1 : caution + dépôt du WNS, un dépôt d'un AUTRE L2 au nom voisin, un engagement. Bloc 2 : l'ancrage.
+        chain.push_block(&block(1, vec![stake(&hex::encode(seq.root()), "caution_1"), depot("WNS"), depot("WNS2"), commit])).unwrap();
+        chain.push_block(&block(2, vec![a1])).unwrap();
+        let hauteurs = |c: &Blockchain, n: &str| c.l2_journal(n).iter().map(|(h, _)| *h).collect::<Vec<u64>>();
+        assert_eq!(hauteurs(&chain, "WNS"), vec![1, 1, 2]);              // ordre de la chaîne, sans "WNS2"
+        assert_eq!(hauteurs(&chain, "WNS2"), vec![1]);
+        assert!(hauteurs(&chain, "AUTRE").is_empty());
+        let j = chain.db.open_tree("l2_journal").unwrap();
+        assert_eq!(j.scan_prefix(format!("~{}", engagement).as_bytes()).count(), 1); // l'engagement est retrouvé sans relire les blocs
+        // Allégée : l'ancrage y est sans ses étapes (elles restent dans le bloc)
+        assert!(matches!(&chain.l2_journal("WNS")[2].1.tx_type, TransactionType::L2Anchor { steps, .. } if steps.is_empty()));
+
+        // Repère perdu : reconstruction complète = journal construit bloc par bloc
+        let instantane = |j: &sled::Tree| j.iter().filter_map(|r| r.ok()).collect::<Vec<_>>();
+        let complet = instantane(&j);
+        j.remove(Blockchain::L2_JOURNAL_TIP).unwrap();
+        chain.sync_l2_journal();
+        assert_eq!(instantane(&j), complet);
+
+        // Repère en retard (arrêt avant l'indexation du bloc 2) : seul le trou est comblé
+        for (k, _) in Blockchain::l2_journal_entries(&chain.get_block_by_height(2).unwrap()) { j.remove(k).unwrap(); }
+        j.insert(Blockchain::L2_JOURNAL_TIP, bincode::serialize(&(1u64, "h1".to_string())).unwrap()).unwrap();
+        chain.sync_l2_journal();
+        assert_eq!(instantane(&j), complet);
+
+        // Bascule : les blocs retirés emportent leurs entrées (sur le disque), le repère suit le nouveau sommet
+        chain.truncate_to(1);
+        assert_eq!(hauteurs(&chain, "WNS"), vec![1, 1]);
+        assert_eq!(j.scan_prefix(b"WNS\0").count(), 2);
+        chain.sync_l2_journal();                                          // repère au sommet : rien à refaire
+        assert_eq!(j.scan_prefix(b"WNS\0").count(), 2);
 
         drop(chain);
         let _ = std::fs::remove_dir_all(&path);
