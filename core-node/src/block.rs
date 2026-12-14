@@ -118,7 +118,7 @@ impl Block {
                 TransactionOutput {
                     stealth_address: "GENESIS".to_string(),
                     kyber_capsule: "GENESIS_KEY".to_string(),
-                    aes_vault: "Wattcoin Nertwork: L'énergie libre et post-quantique. 07/Septembre/2026 - Wattcoin casse les règles.".to_string(),
+                    aes_vault: "Wattcoin Network: L'énergie libre et post-quantique. 07/Septembre/2026 - Wattcoin casse les règles.".to_string(),
                     amount: 0,
                 }
             ],
@@ -141,7 +141,7 @@ impl Block {
         };
 
         let mut genesis_block = Block { header, transactions };
-        // Calcul automatique du tx_root incluant les 65 transactions
+        // Calcul automatique du tx_root
         genesis_block.header.tx_root = genesis_block.calculate_tx_root();
         genesis_block
     }

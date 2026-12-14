@@ -749,13 +749,7 @@ async fn main() {
 								wattcoin_core::api::LAST_PRICE_SATS.store(*clearing_price_sats, std::sync::atomic::Ordering::Relaxed);
 							}
 
-							for k in tx.one_time_keys() {
-								chain.spent_key_images.insert(k);
-							}
-							// Les UTXO dépensés aussi (sinon ils ne sont marqués qu'au redémarrage)
-							for input in &tx.inputs {
-								chain.spent_key_images.insert(input.utxo_id.clone());
-							}
+							// I-D : les dépenses (UTXO et clés à usage unique) sont inscrites dans "spent_index" par push_block
 						}
 
                         let _ = chain.push_block(&candidate_block);

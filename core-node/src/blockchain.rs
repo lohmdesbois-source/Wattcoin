@@ -1079,10 +1079,12 @@ impl Blockchain {
     //        Un cumul PAR HAUTEUR (pas un compteur unique) : un bloc réindexé après un arrêt réécrit la même valeur.
     // I-L  : le loto (arbre "lottery_index") : 'R' ‖ hauteur → (début du tour, cagnotte L1) à la fin de CE bloc ;
     //        'T' ‖ hauteur ‖ position → ticket (identifiant, joueur). Le tour commence au dernier LotteryPayout (hauteur, position).
+    // I-D  : les dépenses L1 (arbre "spent_index", identifiant dépensé ou clé à usage unique → hauteur), même repère.
+    //        is_spent() = le cache en RAM (microblocs) OU cet index : plus de relecture de la chaîne au démarrage ni aux bascules.
     // ==========================================
     const L2_JOURNAL_TIP: &'static [u8] = b"#tip";
     const DERIVED_INDEX_VERSION_KEY: &'static [u8] = b"#ver";
-    const DERIVED_INDEX_VERSION: u32 = 3; // I-H : 1 = journal L2 + sorties + HTLC ; I-S : 2 = + offre cumulée ; I-L : 3 = + loto
+    const DERIVED_INDEX_VERSION: u32 = 4; // I-H : 1 = journal L2 + sorties + HTLC ; I-S : 2 = + offre cumulée ; I-L : 3 = + loto ; I-D : 4 = + dépenses
 
     /// Le nom du L2 d'une TX (None : pas une TX L2 nommée)
     fn l2_name_of(tx: &Transaction) -> Option<&str> {
@@ -1175,6 +1177,18 @@ impl Blockchain {
             let h = u64::from_be_bytes(k.get(prefix.len()..prefix.len() + 8)?.try_into().ok()?);
             Some((h, bincode::deserialize::<Transaction>(&v).ok()?))
         }).filter(|(h, _)| *h <= self.current_height).collect()
+    }
+
+    /// I-D : les dépenses d'un bloc, les MÊMES que l'ancien rebuild_spent_cache (les entrées et les clés à usage unique
+    /// de chaque TX) : identifiant dépensé → hauteur
+    fn spent_index_entries(block: &Block) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let h = block.header.index.to_be_bytes().to_vec();
+        let mut out = Vec::new();
+        for tx in &block.transactions {
+            for input in &tx.inputs { out.push((input.utxo_id.as_bytes().to_vec(), h.clone())); }
+            for k in tx.one_time_keys() { out.push((k.into_bytes(), h.clone())); }
+        }
+        out
     }
 
     /// I-L : clés de l'index du loto
@@ -1299,6 +1313,9 @@ impl Blockchain {
         for (k, v) in Self::lottery_ticket_entries(block) { lo.insert(k, v).map_err(|e| e.to_string())?; }
         let round = bincode::serialize(&Self::lottery_round(prev_round, block)).map_err(|e| e.to_string())?;
         lo.insert(Self::lottery_round_key(h), round).map_err(|e| e.to_string())?;
+        // I-D : les dépenses du bloc, avant la version et le repère
+        let sd = self.db.open_tree("spent_index").map_err(|e| e.to_string())?;
+        for (k, v) in Self::spent_index_entries(block) { sd.insert(k, v).map_err(|e| e.to_string())?; }
         // I-H : le genesis indexé = index construits depuis zéro par CE code → leur version
         if block.header.index == 0 {
             j.insert(Self::DERIVED_INDEX_VERSION_KEY, Self::DERIVED_INDEX_VERSION.to_be_bytes().to_vec()).map_err(|e| e.to_string())?;
@@ -1333,6 +1350,12 @@ impl Blockchain {
             let _ = lo.remove(Self::lottery_round_key(block.header.index));
             for (k, _) in Self::lottery_ticket_entries(block) { let _ = lo.remove(k); }
         }
+        // I-D : seulement les dépenses écrites par CE bloc (même hauteur) : jamais celles d'un autre bloc
+        if let Ok(sd) = self.db.open_tree("spent_index") {
+            for (k, v) in Self::spent_index_entries(block) {
+                if sd.get(&k).ok().flatten().map_or(false, |cur| cur.as_ref() == v.as_slice()) { let _ = sd.remove(k); }
+            }
+        }
     }
 
     /// Au démarrage : repère au sommet → rien ; en retard sur NOTRE chaîne → on comble ;
@@ -1353,6 +1376,7 @@ impl Blockchain {
                 if let Ok(x) = self.db.open_tree("htlc_journal") { let _ = x.clear(); } // I-H : l'index HTLC aussi
                 if let Ok(sp) = self.db.open_tree("supply_index") { let _ = sp.clear(); } // I-S : l'offre cumulée aussi
                 if let Ok(lo) = self.db.open_tree("lottery_index") { let _ = lo.clear(); } // I-L : le loto aussi
+                if let Ok(sd) = self.db.open_tree("spent_index") { let _ = sd.clear(); } // I-D : les dépenses aussi
                 0
             }
         };
@@ -1884,25 +1908,22 @@ impl Blockchain {
         Ok(())
     }
 
+	/// I-D : déjà dépensé ? Le cache en RAM (microblocs, et ce qui y a été ajouté depuis le dernier démarrage)
+	/// OU l'index des dépenses L1, borné à current_height. LA question unique : validate, prepare, microblocs, mempool.
+	pub fn is_spent(&self, k: &str) -> bool {
+		self.spent_key_images.contains(k)
+			|| self.db.open_tree("spent_index").ok()
+				.and_then(|t| t.get(k.as_bytes()).ok().flatten())
+				.and_then(|v| v.as_ref().try_into().ok().map(u64::from_be_bytes))
+				.map_or(false, |h| h <= self.current_height)
+	}
+
 	fn rebuild_spent_cache(&mut self) {
         self.spent_key_images.clear();
         
-        // Rechargement des dépenses L1
-        for result in self.db.iter() {
-            if let Ok((_, value)) = result {
-                if let Ok(block) = bincode::deserialize::<Block>(&value) {
-                    for tx in &block.transactions {
-                        for input in &tx.inputs {
-                            self.spent_key_images.insert(input.utxo_id.clone()); 
-                        }
-                        for k in tx.one_time_keys() {
-                            self.spent_key_images.insert(k);
-                        }
-                    }
-                }
-            }
-        }
-        
+        // I-D : les dépenses L1 ne sont plus rechargées ici : l'index "spent_index" (tenu avec les blocs) les donne à is_spent.
+        //       Le cache en RAM ne garde que les dépenses des microblocs (jusqu'à l'étape 5).
+
         // Rechargement des MicroBlocs L2 (Anti Double-Dépense absolue)
         if let Ok(l2_tree) = self.db.open_tree("l2_blocks") {
             for result in l2_tree.iter() {
@@ -2033,7 +2054,7 @@ impl Blockchain {
 
         let mut valid_transactions = Vec::new();
         let mut l1_total_fees = 0;
-        let mut temp_spent_images = self.spent_key_images.clone(); 
+        let mut temp_spent_images = HashSet::new(); // I-D : seulement les dépenses de CE bloc (le reste : self.is_spent, sans copie) 
         
         // On garde 1 Mo de marge pour la Coinbase et les en-têtes
         let mut current_block_size = 1024 * 1024; 
@@ -2210,7 +2231,7 @@ impl Blockchain {
 
                 if tx.tx_type != TransactionType::Coinbase {
                     for input in &tx.inputs {
-                        if temp_spent_images.contains(&input.utxo_id) {
+                        if self.is_spent(&input.utxo_id) || temp_spent_images.contains(&input.utxo_id) {
                             double_spend = true; break;
                         }
                         // VÉRIFICATION D'EXISTENCE (Le réseau fait confiance à la validité de la signature WOTS+)
@@ -2229,7 +2250,7 @@ impl Blockchain {
 					
 					// LE BOUCLIER WOTS+ DU MINEUR
                     for k in tx.one_time_keys() {
-                        if temp_spent_images.contains(&k) {
+                        if self.is_spent(&k) || temp_spent_images.contains(&k) {
                             println!("⛔ Rejet : Clé WOTS+ déjà utilisée dans ce bloc !");
                             double_spend = true;
                         }
@@ -2687,7 +2708,7 @@ impl Blockchain {
 
 			if tx.tx_type != TransactionType::Coinbase {
                 for input in &tx.inputs {
-                    if self.spent_key_images.contains(&input.utxo_id) || !block_key_images.insert(input.utxo_id.clone()) {
+                    if self.is_spent(&input.utxo_id) || !block_key_images.insert(input.utxo_id.clone()) {
                         return Err(format!("Double-dépense détectée sur l'UTXO : {}", input.utxo_id));
                     }
                     
@@ -2770,7 +2791,7 @@ impl Blockchain {
 			}
 
 			for ki in tx.one_time_keys() {
-				if self.spent_key_images.contains(&ki) || !block_key_images.insert(ki) {
+				if self.is_spent(&ki) || !block_key_images.insert(ki) {
 					return Err("Tentative de double-dépense détectée !".to_string());
 				}
 			}
@@ -2880,7 +2901,7 @@ impl Blockchain {
                 expected_subsidy + total_block_fees, total_coinbase_output));
         }
 
-        for ki in block_key_images { self.spent_key_images.insert(ki); }
+        // I-D : plus d'insertion en RAM : push_block (juste en dessous) inscrit ces dépenses dans "spent_index"
         
         // 3c-4b-0 : target_hex est vérifié plus haut, plus rien à compléter
         let _ = self.push_block(&block);
@@ -3031,7 +3052,7 @@ impl Blockchain {
 			
 			// MARQUER L'UTXO COMME DÉPENSÉ
             for input in &tx.inputs {
-                if self.spent_key_images.contains(&input.utxo_id) || temp_spent.contains(&input.utxo_id) {
+                if self.is_spent(&input.utxo_id) || temp_spent.contains(&input.utxo_id) {
                     return Err("❌ FRAUDE L2 : Double dépense UTXO détectée dans le MicroBloc !".into());
                 }
                 // EXISTENCE + MONTANT RÉEL (L1 ou L2) : pas de planche à billets via un input inventé
@@ -3060,7 +3081,7 @@ impl Blockchain {
             expected_fees += tx.fee;
 
             for ki in tx.one_time_keys() {
-                if self.spent_key_images.contains(&ki) || temp_spent.contains(&ki) {
+                if self.is_spent(&ki) || temp_spent.contains(&ki) {
                     return Err("❌ FRAUDE L2 : Double dépense UTXO détectée dans le MicroBloc !".into());
                 }
                 temp_spent.insert(ki);
@@ -4658,6 +4679,44 @@ mod l2_tests {
         chain.truncate_to(2);
         let (pot, t) = meme(&chain);
         assert_eq!((pot, ids(&t)), (119, vec!["t_a".to_string(), "t_b".to_string()]));
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn index_depenses_suit_la_chaine() {
+        let path = std::env::temp_dir().join(format!("wattcoin_index_depenses_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let depense = |id: &str| tx(TransactionType::Standard,
+            vec![TransactionInput { utxo_id: id.into(), amount: 1, source_height: 0, owner_otp: String::new(), owner: 0 }], vec![]);
+        // Une clé à usage unique sans signature : le marqueur L2EXIT_ d'une sortie de secours (one_time_keys)
+        let sortie = tx(TransactionType::L2Exit { l2_name: "WNS".into(), proof: None, deposit: 3, owner_otp: String::new() }, vec![], vec![]);
+        let marque = format!("L2EXIT_WNS_{}", deposit_id("WNS", 3));
+
+        chain.push_block(&block(1, vec![depense("u1")])).unwrap();
+        chain.push_block(&block(2, vec![depense("u2")])).unwrap();
+        chain.push_block(&block(3, vec![sortie])).unwrap();
+        assert!(chain.is_spent("u1") && chain.is_spent("u2") && chain.is_spent(&marque) && !chain.is_spent("u3"));
+
+        // Redémarrage : le cache en RAM ne garde plus que les microblocs (aucun ici), l'index répond seul
+        chain.rebuild_spent_cache();
+        assert!(chain.spent_key_images.is_empty());
+        assert!(chain.is_spent("u1") && chain.is_spent("u2") && chain.is_spent(&marque));
+
+        // Version perdue : reconstruction complète = même index
+        let sd = chain.db.open_tree("spent_index").unwrap();
+        let instantane = |t: &sled::Tree| t.iter().filter_map(|r| r.ok()).collect::<Vec<_>>();
+        let complet = instantane(&sd);
+        chain.db.open_tree("l2_journal").unwrap().remove(Blockchain::DERIVED_INDEX_VERSION_KEY).unwrap();
+        chain.sync_l2_journal();
+        assert_eq!(instantane(&sd), complet);
+
+        // Bascule : les dépenses des blocs retirés sont libérées, sans relire la chaîne
+        chain.truncate_to(1);
+        chain.rebuild_spent_cache();
+        assert!(chain.is_spent("u1") && !chain.is_spent("u2") && !chain.is_spent(&marque));
 
         drop(chain);
         let _ = std::fs::remove_dir_all(&path);

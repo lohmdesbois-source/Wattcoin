@@ -136,7 +136,7 @@ pub fn check_tx_admission(chain: &Blockchain, pool: &[Transaction], tx: &Transac
     let keys = tx_spent_keys(tx);
     let mut uniq: std::collections::HashSet<String> = std::collections::HashSet::new();
     if !keys.iter().all(|k| uniq.insert(k.clone())) { return Err("❌ Input dupliqué dans la transaction".into()); }
-    if let Some(k) = keys.iter().find(|k| chain.spent_key_images.contains(*k)) {
+    if let Some(k) = keys.iter().find(|k| chain.is_spent(k.as_str())) {
         return Err(format!("❌ UTXO ou clé WOTS+ déjà dépensé on-chain ({}…)", k.get(0..16).unwrap_or(k)));
     }
     for m in pool {
@@ -244,7 +244,7 @@ pub fn purge_mempool(chain: &Blockchain, pool: &mut Vec<Transaction>) {
         let keys = tx_spent_keys(tx);
         let mut uniq: std::collections::HashSet<String> = std::collections::HashSet::new();
         if !keys.iter().all(|k| uniq.insert(k.clone())) { return false; }
-        if keys.iter().any(|k| chain.spent_key_images.contains(k) || reserved.contains(k)) { return false; }
+        if keys.iter().any(|k| chain.is_spent(k.as_str()) || reserved.contains(k)) { return false; }
         reserved.extend(keys);
         true
     });
