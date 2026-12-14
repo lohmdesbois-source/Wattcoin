@@ -234,9 +234,7 @@ impl Blockchain {
 	
 	pub fn get_htlc_state(&self, hash: &str) -> HtlcState {
 		let mut st = HtlcState { swap: None, lock_timeout: None, locked_amount: 0, settled: false, refunded: false };
-		for i in 0..=self.current_height {
-			let Some(b) = self.get_block_by_height(i) else { continue };
-			for tx in &b.transactions {
+		for (_, tx) in self.htlc_journal(hash) { // I-H : les TX HTLC de CE hash, dans l'ordre de la chaîne (avant : tous les blocs relus)
 				match &tx.tx_type {
 					TransactionType::DexSettlement { swaps, .. } => {
 						for s in swaps { if s.htlc_hash == hash { st.swap = Some(s.clone()); } }
@@ -257,7 +255,6 @@ impl Blockchain {
 					TransactionType::HTLCRefund { hash: h } if h == hash => { st.settled = true; st.refunded = true; }
 					_ => {}
 				}
-			}
 		}
 		st
 	}
@@ -942,6 +939,21 @@ impl Blockchain {
 		Ok(())
 	}
 	
+	// L1-0b : règle IDENTIFIANT INÉDIT unique : utilisée par validate (L1 + L2), prepare et la mempool.
+	// Chaque sortie porte un identifiant non vide, jamais vu sur la chaîne (find_utxo rend aussi les sorties dépensées)
+	// et unique dans le bloc (`block_ids`). Sinon un attaquant recrée l'identifiant de l'UTXO d'autrui : find_utxo rend
+	// SA sortie (la plus récente), la victime ne peut plus dépenser, et une fois l'identifiant dépensé ses fonds sont gelés à vie.
+	pub fn check_new_outputs(&self, tx: &Transaction, block_ids: &mut HashSet<String>) -> Result<(), String> {
+		for out in &tx.outputs {
+			let id = &out.kyber_capsule;
+			let short = id.get(0..16).unwrap_or(id);
+			if id.is_empty() { return Err("❌ IDENTIFIANT : sortie sans identifiant.".into()); }
+			if !block_ids.insert(id.clone()) { return Err(format!("❌ IDENTIFIANT : {}… en double dans le bloc.", short)); }
+			if self.find_utxo(id).is_some() { return Err(format!("❌ IDENTIFIANT : {}… existe déjà sur la chaîne.", short)); }
+		}
+		Ok(())
+	}
+
 	// Règle PROPRIÉTÉ unique : utilisée par validate (L1 + L2), prepare et la mempool
 	// Chaque input doit appartenir à la racine de SA preuve (tx.owners[input.owner]).
 	// Les signatures des preuves sont déjà vérifiées par is_valid() (hash complet, racines et feuilles distinctes).
@@ -1058,8 +1070,19 @@ impl Blockchain {
     //   '~' ‖ engagement ‖ 0x00 ‖ hauteur → (vide) : un engagement de contestation gravé
     //   "#tip"                            → (hauteur, hash) du dernier bloc indexé : absent ou incohérent = à reconstruire
     // Les fonctions L2 y lisent les TX d'UN L2, dans l'ordre de la chaîne, au lieu de relire tous les blocs.
+    // L1-1 : l'index des sorties (arbre "utxo_index", identifiant → (hauteur, sortie)) est tenu par les MÊMES fonctions,
+    //        sous le MÊME repère "#tip" : les deux index dérivés sont toujours cohérents entre eux (une seule passe au démarrage).
+    // I-H  : l'index HTLC (arbre "htlc_journal", hash ‖ 0x00 ‖ hauteur ‖ position ‖ rang du swap → TX allégée), même repère.
+    // "#ver" : version des index dérivés, écrite quand le genesis est indexé (index construit depuis zéro).
+    //          Absente ou ancienne → reconstruction complète : un index ajouté plus tard n'a qu'à incrémenter la version.
+    // I-S  : l'offre cumulée (arbre "supply_index", hauteur → offre émise jusqu'à CE bloc inclus), même repère.
+    //        Un cumul PAR HAUTEUR (pas un compteur unique) : un bloc réindexé après un arrêt réécrit la même valeur.
+    // I-L  : le loto (arbre "lottery_index") : 'R' ‖ hauteur → (début du tour, cagnotte L1) à la fin de CE bloc ;
+    //        'T' ‖ hauteur ‖ position → ticket (identifiant, joueur). Le tour commence au dernier LotteryPayout (hauteur, position).
     // ==========================================
     const L2_JOURNAL_TIP: &'static [u8] = b"#tip";
+    const DERIVED_INDEX_VERSION_KEY: &'static [u8] = b"#ver";
+    const DERIVED_INDEX_VERSION: u32 = 3; // I-H : 1 = journal L2 + sorties + HTLC ; I-S : 2 = + offre cumulée ; I-L : 3 = + loto
 
     /// Le nom du L2 d'une TX (None : pas une TX L2 nommée)
     fn l2_name_of(tx: &Transaction) -> Option<&str> {
@@ -1101,10 +1124,185 @@ impl Blockchain {
         out
     }
 
+    /// L1-1 : les entrées de l'index des sorties d'un bloc : identifiant → (hauteur, sortie COMPLÈTE, comme l'ancien find_utxo)
+    fn utxo_index_entries(block: &Block) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let h = block.header.index;
+        block.transactions.iter().flat_map(|tx| tx.outputs.iter())
+            .map(|o| (o.kyber_capsule.as_bytes().to_vec(), bincode::serialize(&(h, o)).unwrap_or_default()))
+            .collect()
+    }
+
+    /// I-H : les entrées de l'index HTLC d'un bloc. Clé : hash ‖ 0x00 ‖ hauteur ‖ position ‖ rang du swap ; valeur : la TX allégée
+    /// (sans signatures ; un DexSettlement ne garde QUE le swap de ce hash). Un claim est rangé sous sha256(secret).
+    fn htlc_journal_entries(block: &Block) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let h = block.header.index.to_be_bytes();
+        let mut out = Vec::new();
+        for (pos, tx) in block.transactions.iter().enumerate() {
+            let mut light = tx.clone();
+            for o in light.owners.iter_mut() { o.signature = None; }
+            light.wots_signature = None;
+            let items: Vec<(String, u32, Transaction)> = match &tx.tx_type {
+                TransactionType::DexSettlement { clearing_price_sats, total_volume_flames, swaps } => swaps.iter().enumerate().map(|(k, s)| {
+                    let mut one = light.clone();
+                    one.tx_type = TransactionType::DexSettlement { clearing_price_sats: *clearing_price_sats,
+                        total_volume_flames: *total_volume_flames, swaps: vec![s.clone()] };
+                    (s.htlc_hash.clone(), k as u32, one)
+                }).collect(),
+                TransactionType::HTLCLock { hash, .. } | TransactionType::HTLCRefund { hash } => vec![(hash.clone(), 0, light)],
+                TransactionType::HTLCClaim { secret } =>
+                    vec![(hex::encode(sha2::Sha256::digest(&hex::decode(secret).unwrap_or_default())), 0, light)],
+                _ => continue,
+            };
+            for (hash, k, t) in items {
+                let mut key = hash.into_bytes();
+                key.push(0);
+                key.extend_from_slice(&h);
+                key.extend_from_slice(&(pos as u32).to_be_bytes());
+                key.extend_from_slice(&k.to_be_bytes());
+                out.push((key, bincode::serialize(&t).unwrap_or_default()));
+            }
+        }
+        out
+    }
+
+    /// I-H : les TX HTLC d'un hash, dans l'ordre de la chaîne. Bornées à current_height (comme l2_journal).
+    /// Un hash qui contient 0x00 peut remonter l'entrée d'un AUTRE hash par préfixe : get_htlc_state refait la comparaison exacte.
+    fn htlc_journal(&self, hash: &str) -> Vec<(u64, Transaction)> {
+        let Ok(t) = self.db.open_tree("htlc_journal") else { return Vec::new() };
+        let mut prefix = hash.as_bytes().to_vec();
+        prefix.push(0);
+        t.scan_prefix(&prefix).filter_map(|r| r.ok()).filter_map(|(k, v)| {
+            let h = u64::from_be_bytes(k.get(prefix.len()..prefix.len() + 8)?.try_into().ok()?);
+            Some((h, bincode::deserialize::<Transaction>(&v).ok()?))
+        }).filter(|(h, _)| *h <= self.current_height).collect()
+    }
+
+    /// I-L : clés de l'index du loto
+    fn lottery_round_key(h: u64) -> Vec<u8> {
+        let mut k = vec![b'R'];
+        k.extend_from_slice(&h.to_be_bytes());
+        k
+    }
+
+    fn lottery_ticket_key(h: u64, pos: u32) -> Vec<u8> {
+        let mut k = vec![b'T'];
+        k.extend_from_slice(&h.to_be_bytes());
+        k.extend_from_slice(&pos.to_be_bytes());
+        k
+    }
+
+    /// I-L : ce qu'une TX verse à la cagnotte L1 (MÊMES règles que l'ancien parcours : sorties LOTTERY_RESERVE
+    /// d'une Coinbase, d'un HTLCLottery ou d'une L2Challenge)
+    fn lottery_reserve(tx: &Transaction) -> u64 {
+        if tx.tx_type != TransactionType::Coinbase && !matches!(tx.tx_type, TransactionType::HTLCLottery { .. } | TransactionType::L2Challenge { .. }) {
+            return 0;
+        }
+        tx.outputs.iter().filter(|o| o.stealth_address == "LOTTERY_RESERVE")
+            .fold(0u64, |acc, o| acc.saturating_add(o.aes_vault.parse::<u64>().unwrap_or(0)))
+    }
+
+    /// I-L : l'état du tour à la fin d'un bloc, à partir de celui du bloc précédent. MÊME règle que l'ancien parcours
+    /// (du plus récent au plus ancien, arrêt au premier LotteryPayout) : dans le bloc d'un tirage, seules les TX placées
+    /// AVANT le payout comptent pour le tour suivant ; celles d'après ne comptent jamais.
+    fn lottery_round(prev: (Option<(u64, u32)>, u64), block: &Block) -> (Option<(u64, u32)>, u64) {
+        let txs = &block.transactions;
+        match txs.iter().position(|tx| matches!(tx.tx_type, TransactionType::LotteryPayout { .. })) {
+            Some(q) => (Some((block.header.index, q as u32)),
+                        txs[..q].iter().fold(0u64, |acc, tx| acc.saturating_add(Self::lottery_reserve(tx)))),
+            None => (prev.0, txs.iter().fold(prev.1, |acc, tx| acc.saturating_add(Self::lottery_reserve(tx)))),
+        }
+    }
+
+    /// I-L : les tickets d'un bloc (un HTLCLottery avec au moins une sortie : l'identifiant de sa sortie 0, le joueur)
+    fn lottery_ticket_entries(block: &Block) -> Vec<(Vec<u8>, Vec<u8>)> {
+        block.transactions.iter().enumerate().filter_map(|(pos, tx)| {
+            let TransactionType::HTLCLottery { player_pubkey, .. } = &tx.tx_type else { return None };
+            let id = tx.outputs.first()?.kyber_capsule.clone();
+            Some((Self::lottery_ticket_key(block.header.index, pos as u32), bincode::serialize(&(id, player_pubkey.clone())).ok()?))
+        }).collect()
+    }
+
+    /// I-L : l'état du tour à la fin du bloc h (début du tour, cagnotte L1)
+    fn lottery_round_at(&self, h: u64) -> (Option<(u64, u32)>, u64) {
+        self.db.open_tree("lottery_index").ok()
+            .and_then(|lo| lo.get(Self::lottery_round_key(h)).ok().flatten())
+            .and_then(|v| bincode::deserialize(&v).ok())
+            .unwrap_or((None, 0))
+    }
+
+    /// I-L : les tickets du tour (bloc du tirage : avant le payout ; blocs suivants : tous), dans l'ordre de l'ancien
+    /// parcours (blocs du plus récent au plus ancien, TX dans l'ordre) : le tri final par identifiant reste identique
+    fn lottery_round_tickets(&self, start: Option<(u64, u32)>) -> Vec<(String, String)> {
+        let Ok(lo) = self.db.open_tree("lottery_index") else { return Vec::new() };
+        let from = start.map_or(0, |(p, _)| p);
+        let mut found: Vec<(u64, u32, String, String)> = lo.range(Self::lottery_ticket_key(from, 0)..)
+            .filter_map(|r| r.ok())
+            .take_while(|(k, _)| k.first() == Some(&b'T'))
+            .filter_map(|(k, v)| {
+                let h = u64::from_be_bytes(k.get(1..9)?.try_into().ok()?);
+                let pos = u32::from_be_bytes(k.get(9..13)?.try_into().ok()?);
+                let (id, pk): (String, String) = bincode::deserialize(&v).ok()?;
+                Some((h, pos, id, pk))
+            })
+            .filter(|(h, pos, _, _)| *h <= self.current_height && start.map_or(true, |(p, q)| *h > p || *pos < q))
+            .collect();
+        found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        found.into_iter().map(|(_, _, id, pk)| (id, pk)).collect()
+    }
+
+    /// I-S : ce qu'un bloc ajoute à l'offre : MÊME formule que l'ancien get_total_supply (coinbase − frais du bloc),
+    /// additions saturées (un bloc hors norme ne fait jamais paniquer le nœud).
+    fn block_supply(block: &Block) -> u64 {
+        let mut block_fees: u64 = 0;
+        for tx in &block.transactions {
+            if tx.tx_type != TransactionType::Coinbase { block_fees = block_fees.saturating_add(tx.fee); }
+        }
+        let mut supply: u64 = 0;
+        for tx in &block.transactions {
+            if tx.tx_type == TransactionType::Coinbase {
+                let mut coinbase_total: u64 = 0;
+                for out in &tx.outputs {
+                    if let Ok(val) = out.aes_vault.parse::<u64>() { coinbase_total = coinbase_total.saturating_add(val); }
+                }
+                supply = supply.saturating_add(coinbase_total.saturating_sub(block_fees));
+            }
+        }
+        supply
+    }
+
     /// Écrit les entrées d'un bloc, PUIS le repère (un arrêt entre les deux : le bloc est réindexé au démarrage)
     fn index_l2_block(&self, block: &Block) -> Result<(), String> {
         let j = self.db.open_tree("l2_journal").map_err(|e| e.to_string())?;
         for (k, v) in Self::l2_journal_entries(block) { j.insert(k, v).map_err(|e| e.to_string())?; }
+        // L1-1 : l'index des sorties, écrit lui aussi AVANT le repère commun
+        let u = self.db.open_tree("utxo_index").map_err(|e| e.to_string())?;
+        for (k, v) in Self::utxo_index_entries(block) { u.insert(k, v).map_err(|e| e.to_string())?; }
+        // I-H : l'index HTLC, écrit lui aussi AVANT le repère commun
+        let x = self.db.open_tree("htlc_journal").map_err(|e| e.to_string())?;
+        for (k, v) in Self::htlc_journal_entries(block) { x.insert(k, v).map_err(|e| e.to_string())?; }
+        // I-S : offre cumulée = celle du bloc précédent + l'apport de CE bloc (le précédent est TOUJOURS indexé avant lui)
+        let sp = self.db.open_tree("supply_index").map_err(|e| e.to_string())?;
+        let h = block.header.index;
+        let prev = if h == 0 { 0 } else {
+            let v = sp.get((h - 1).to_be_bytes()).map_err(|e| e.to_string())?
+                .ok_or(format!("offre cumulée absente au bloc {}", h - 1))?;
+            u64::from_be_bytes(v.as_ref().try_into().map_err(|_| "offre cumulée illisible".to_string())?)
+        };
+        sp.insert(h.to_be_bytes(), prev.saturating_add(Self::block_supply(block)).to_be_bytes().to_vec()).map_err(|e| e.to_string())?;
+        // I-L : les tickets du bloc, puis l'état du tour = celui du bloc précédent + CE bloc
+        let lo = self.db.open_tree("lottery_index").map_err(|e| e.to_string())?;
+        let prev_round: (Option<(u64, u32)>, u64) = if h == 0 { (None, 0) } else {
+            let v = lo.get(Self::lottery_round_key(h - 1)).map_err(|e| e.to_string())?
+                .ok_or(format!("état du loto absent au bloc {}", h - 1))?;
+            bincode::deserialize(&v).map_err(|_| "état du loto illisible".to_string())?
+        };
+        for (k, v) in Self::lottery_ticket_entries(block) { lo.insert(k, v).map_err(|e| e.to_string())?; }
+        let round = bincode::serialize(&Self::lottery_round(prev_round, block)).map_err(|e| e.to_string())?;
+        lo.insert(Self::lottery_round_key(h), round).map_err(|e| e.to_string())?;
+        // I-H : le genesis indexé = index construits depuis zéro par CE code → leur version
+        if block.header.index == 0 {
+            j.insert(Self::DERIVED_INDEX_VERSION_KEY, Self::DERIVED_INDEX_VERSION.to_be_bytes().to_vec()).map_err(|e| e.to_string())?;
+        }
         let tip = bincode::serialize(&(block.header.index, block.header.hash.clone())).map_err(|e| e.to_string())?;
         j.insert(Self::L2_JOURNAL_TIP, tip).map_err(|e| e.to_string())?;
         Ok(())
@@ -1115,6 +1313,26 @@ impl Blockchain {
         if let Ok(j) = self.db.open_tree("l2_journal") {
             for (k, _) in Self::l2_journal_entries(block) { let _ = j.remove(k); }
         }
+        // L1-1 : seulement les entrées écrites par CE bloc (même hauteur) : retirer un bloc n'efface jamais l'entrée d'un autre
+        if let Ok(u) = self.db.open_tree("utxo_index") {
+            for (k, _) in Self::utxo_index_entries(block) {
+                let mine = u.get(&k).ok().flatten()
+                    .and_then(|v| bincode::deserialize::<(u64, TransactionOutput)>(&v).ok())
+                    .map_or(false, |(h, _)| h == block.header.index);
+                if mine { let _ = u.remove(k); }
+            }
+        }
+        // I-H : clés propres au bloc (hauteur et position dedans) : jamais celles d'un autre bloc
+        if let Ok(x) = self.db.open_tree("htlc_journal") {
+            for (k, _) in Self::htlc_journal_entries(block) { let _ = x.remove(k); }
+        }
+        // I-S : le cumul de CETTE hauteur
+        if let Ok(sp) = self.db.open_tree("supply_index") { let _ = sp.remove(block.header.index.to_be_bytes()); }
+        // I-L : l'état du tour de CETTE hauteur et ses tickets
+        if let Ok(lo) = self.db.open_tree("lottery_index") {
+            let _ = lo.remove(Self::lottery_round_key(block.header.index));
+            for (k, _) in Self::lottery_ticket_entries(block) { let _ = lo.remove(k); }
+        }
     }
 
     /// Au démarrage : repère au sommet → rien ; en retard sur NOTRE chaîne → on comble ;
@@ -1122,9 +1340,21 @@ impl Blockchain {
     fn sync_l2_journal(&self) {
         let Ok(j) = self.db.open_tree("l2_journal") else { return };
         let tip: Option<(u64, String)> = j.get(Self::L2_JOURNAL_TIP).ok().flatten().and_then(|v| bincode::deserialize(&v).ok());
+        // L1-1 : un index des sorties vide (base d'avant L1-1 : le genesis a toujours une sortie) compte comme incohérent
+        let utxo_ok = self.db.open_tree("utxo_index").map_or(false, |u| !u.is_empty());
+        // I-H : index construits par une autre version (ou base d'avant "#ver") → reconstruction complète
+        let ver_ok = j.get(Self::DERIVED_INDEX_VERSION_KEY).ok().flatten()
+            .map_or(false, |v| v[..] == Self::DERIVED_INDEX_VERSION.to_be_bytes()[..]);
         let from = match tip {
-            Some((h, hash)) if h <= self.current_height && self.get_block_by_height(h).map_or(false, |b| b.header.hash == hash) => h + 1,
-            _ => { let _ = j.clear(); 0 }
+            Some((h, hash)) if utxo_ok && ver_ok && h <= self.current_height && self.get_block_by_height(h).map_or(false, |b| b.header.hash == hash) => h + 1,
+            _ => {
+                let _ = j.clear();
+                if let Ok(u) = self.db.open_tree("utxo_index") { let _ = u.clear(); } // L1-1 : les deux index repartent ensemble
+                if let Ok(x) = self.db.open_tree("htlc_journal") { let _ = x.clear(); } // I-H : l'index HTLC aussi
+                if let Ok(sp) = self.db.open_tree("supply_index") { let _ = sp.clear(); } // I-S : l'offre cumulée aussi
+                if let Ok(lo) = self.db.open_tree("lottery_index") { let _ = lo.clear(); } // I-L : le loto aussi
+                0
+            }
         };
         if from > self.current_height { return; }
         println!("🗂️ [JOURNAL L2] Indexation des blocs {} à {}...", from, self.current_height);
@@ -1712,35 +1942,11 @@ impl Blockchain {
     }
 	
     pub fn get_total_supply(&self) -> u64 {
-        let mut supply = 0;
-        
-        for result in self.db.iter() {
-            if let Ok((_, value)) = result {
-                if let Ok(block) = bincode::deserialize::<Block>(&value) {
-                    let mut block_fees = 0;
-                    
-                    for tx in &block.transactions {
-                        if tx.tx_type != TransactionType::Coinbase {
-                            block_fees += tx.fee;
-                        }
-                    }
-                    
-                    for tx in &block.transactions {
-                        if tx.tx_type == TransactionType::Coinbase {
-                            let mut coinbase_total = 0;
-                            
-                            for out in &tx.outputs {
-                                if let Ok(val) = out.aes_vault.parse::<u64>() {
-                                    coinbase_total += val;
-                                }
-                            }
-                            supply += coinbase_total.saturating_sub(block_fees);
-                        }
-                    }
-                }
-            }
-        }
-        supply
+        // I-S : une lecture dans l'offre cumulée, au sommet de NOTRE chaîne (avant : toute la base relue, bloc par bloc)
+        self.db.open_tree("supply_index").ok()
+            .and_then(|sp| sp.get(self.current_height.to_be_bytes()).ok().flatten())
+            .and_then(|v| v.as_ref().try_into().ok().map(u64::from_be_bytes))
+            .unwrap_or(0)
     }
 
     // Mise à jour pour lire l'arbre Sled
@@ -1750,32 +1956,15 @@ impl Blockchain {
 
         let mut valid_l1_hashes = std::collections::HashSet::new();
 
-        'block_loop: for result in self.db.iter().rev() {
-            if let Ok((_, value)) = result {
-                if let Ok(block) = bincode::deserialize::<Block>(&value) {
-                    valid_l1_hashes.insert(block.header.hash.clone()); 
-                    
-                    for tx in &block.transactions {
-                        if let TransactionType::HTLCLottery { player_pubkey, .. } = &tx.tx_type {
-                            if !tx.outputs.is_empty() {
-                                let ticket_id = tx.outputs[0].kyber_capsule.clone();
-                                tickets.push((ticket_id, player_pubkey.clone()));
-                            }
-                        }
-                        
-                        if tx.tx_type == TransactionType::Coinbase || matches!(tx.tx_type, TransactionType::HTLCLottery { .. } | TransactionType::L2Challenge { .. }) {
-                            for out in &tx.outputs {
-                                if out.stealth_address == "LOTTERY_RESERVE" {
-                                    pot += out.aes_vault.parse::<u64>().unwrap_or(0);
-                                }
-                            }
-                        }
-                        
-                        if let TransactionType::LotteryPayout { .. } = &tx.tx_type {
-                            break 'block_loop; 
-                        }
-                    }
-                }
+        // I-L : le tour en cours (début + cagnotte L1) lu dans l'index, puis les tickets du tour seulement
+        //       (avant : toute la base relue, du plus récent au plus ancien, jusqu'au dernier LotteryPayout)
+        let (start, l1_pot) = self.lottery_round_at(self.current_height);
+        pot = pot.saturating_add(l1_pot);
+        tickets.extend(self.lottery_round_tickets(start));
+        // Les blocs L1 du tour (parents valides des microblocs) : seulement tant que l'ancien L2 existe
+        if self.db.open_tree("l2_blocks").map_or(false, |t| !t.is_empty()) {
+            for h in start.map_or(0, |(p, _)| p)..=self.current_height {
+                if let Some(b) = self.get_block_by_height(h) { valid_l1_hashes.insert(b.header.hash.clone()); }
             }
         }
 
@@ -1855,6 +2044,7 @@ impl Blockchain {
 		let mut block_htlc_settled = HashSet::new();
 		let mut block_anchored = HashSet::new();
 		let mut block_challenged = HashSet::new();
+		let mut block_output_ids = HashSet::new(); // L1-0b
 
         for tx in &transactions {
 			// On ignore les parts ici, on les traitera proprement après
@@ -1971,6 +2161,12 @@ impl Blockchain {
 				
 				// Propriété : chaque input appartient à la racine de sa preuve (tx.owners)
 				if let Err(e) = self.check_ownership(tx) {
+					println!("⛔ Rejet {}", e);
+					continue;
+				}
+
+				// L1-0b : chaque sortie porte un identifiant inédit - Même règle que le validateur (fonction unique)
+				if let Err(e) = self.check_new_outputs(tx, &mut block_output_ids) {
 					println!("⛔ Rejet {}", e);
 					continue;
 				}
@@ -2458,8 +2654,11 @@ impl Blockchain {
 		let mut block_htlc_settled = HashSet::new();
 		let mut block_anchored = HashSet::new();
 		let mut block_challenged = HashSet::new();
+		let mut block_output_ids = HashSet::new(); // L1-0b
 
         for tx in &block.transactions {
+			// L1-0b : chaque sortie (coinbase comprise) porte un identifiant inédit
+			self.check_new_outputs(tx, &mut block_output_ids)?;
 			if tx.tx_type == TransactionType::Coinbase {
 				coinbase_count += 1;
 				// On additionne ABSOLUMENT TOUS les outputs de la Coinbase !
@@ -2814,6 +3013,10 @@ impl Blockchain {
             return Err("❌ FRAUDE L2 : La première transaction doit être la MicroCoinbase.".into());
         }
 
+        // L1-0b : chaque sortie (MicroCoinbase comprise) porte un identifiant inédit
+        let mut mb_output_ids = HashSet::new();
+        for tx in &micro_block.transactions { self.check_new_outputs(tx, &mut mb_output_ids)?; }
+
         let mut expected_fees = 0u64;
         let mut temp_spent = std::collections::HashSet::new();
 
@@ -2952,15 +3155,10 @@ impl Blockchain {
 	
 	pub fn find_utxo(&self, utxo_id: &str) -> Option<TransactionOutput> {
         // 1. L1 : les blocs (y compris les sorties L2_WATT_ créées par un passage L1 → L2)
-        for i in (0..=self.current_height).rev() {
-            if let Some(block) = self.get_block_by_height(i) {
-                for tx in &block.transactions {
-                    for out in &tx.outputs {
-                        if out.kyber_capsule == utxo_id {
-                            return Some(out.clone());
-                        }
-                    }
-                }
+        //    L1-1 : une lecture dans l'index des sorties, bornée à current_height comme l'ancien parcours des blocs
+        if let Ok(Some(v)) = self.db.open_tree("utxo_index").and_then(|u| u.get(utxo_id.as_bytes())) {
+            if let Ok((h, out)) = bincode::deserialize::<(u64, TransactionOutput)>(&v) {
+                if h <= self.current_height { return Some(out); }
             }
         }
         // 2. L2 interne : les MicroBlocs (sorties créées sur le L2, monnaie rendue, MicroCoinbase)
@@ -4255,6 +4453,217 @@ mod l2_tests {
     }
 
     #[test]
+    fn index_utxo_suit_la_chaine() {
+        let path = std::env::temp_dir().join(format!("wattcoin_index_utxo_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let sortie = |id: &str, montant: u64| tx(TransactionType::Standard, vec![],
+            vec![TransactionOutput { stealth_address: "kyber.r".into(), kyber_capsule: id.into(), aes_vault: String::new(), amount: montant }]);
+        chain.push_block(&block(1, vec![sortie("a", 1)])).unwrap();
+        chain.push_block(&block(2, vec![sortie("b", 2), sortie("c", 3)])).unwrap();
+
+        // find_utxo = l'ancien parcours complet des blocs
+        let parcours = |c: &Blockchain, id: &str| (0..=c.current_height).rev().filter_map(|i| c.get_block_by_height(i))
+            .flat_map(|b| b.transactions).flat_map(|t| t.outputs).find(|o| o.kyber_capsule == id);
+        for id in ["GENESIS_KEY", "a", "b", "c", "absent"] { assert_eq!(chain.find_utxo(id), parcours(&chain, id), "{}", id); }
+        assert_eq!(chain.find_utxo("c").unwrap().amount, 3);
+
+        // Repère perdu, ou index vide (base d'avant L1-1) : reconstruction = index construit bloc par bloc
+        let u = chain.db.open_tree("utxo_index").unwrap();
+        let instantane = |t: &sled::Tree| t.iter().filter_map(|r| r.ok()).collect::<Vec<_>>();
+        let complet = instantane(&u);
+        chain.db.open_tree("l2_journal").unwrap().remove(Blockchain::L2_JOURNAL_TIP).unwrap();
+        chain.sync_l2_journal();
+        assert_eq!(instantane(&u), complet);
+        u.clear().unwrap();
+        chain.sync_l2_journal();
+        assert_eq!(instantane(&u), complet);
+
+        // Bascule : les sorties des blocs retirés quittent l'index
+        chain.truncate_to(1);
+        assert!(chain.find_utxo("b").is_none() && chain.find_utxo("c").is_none());
+        assert_eq!(chain.find_utxo("a").unwrap().amount, 1);
+        assert_eq!(u.len(), 2);                                            // GENESIS_KEY + "a"
+
+        // Hauteur réécrite : l'ancien bloc 2 emporte ses sorties
+        chain.push_block(&block(2, vec![sortie("d", 4)])).unwrap();
+        chain.push_block(&block(2, vec![sortie("e", 5)])).unwrap();
+        assert!(chain.find_utxo("d").is_none());
+        assert_eq!(chain.find_utxo("e").unwrap().amount, 5);
+
+        // Précaution (blocs NON validés, identifiant en double) : retirer un bloc n'efface que SES entrées
+        chain.push_block(&block(3, vec![sortie("e", 6)])).unwrap();      // l'entrée "e" appartient désormais au bloc 3
+        chain.push_block(&block(2, vec![sortie("f", 7)])).unwrap();      // le bloc 2 rejoué retire SES sorties, pas celle du bloc 3
+        assert!(u.get("e").unwrap().is_some());
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn index_htlc_suit_la_chaine() {
+        let path = std::env::temp_dir().join(format!("wattcoin_index_htlc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let secret = hex::encode([7u8; 32]);
+        let hash = hex::encode(sha2::Sha256::digest([7u8; 32]));
+        let swap = crate::transaction::SwapContract { buyer_watt_address: "acheteur".into(), buyer_btc_address: String::new(),
+            buyer_btc_pubkey: String::new(), seller_watt_address: "vendeur".into(), seller_btc_address: String::new(),
+            seller_btc_pubkey: String::new(), watt_amount_flames: 50, btc_amount_sats: 1, htlc_hash: hash.clone() };
+        let autre = crate::transaction::SwapContract { htlc_hash: "autre".into(), ..swap.clone() };
+        let dex = tx(TransactionType::DexSettlement { clearing_price_sats: 1, total_volume_flames: 100, swaps: vec![swap.clone(), autre] }, vec![], vec![]);
+        let lock = |montant: u64| tx(TransactionType::HTLCLock { hash: hash.clone(), timeout_block: 100 + montant }, vec![],
+            vec![TransactionOutput { stealth_address: format!("htlc_watt_{}", montant), kyber_capsule: format!("lock_{}", montant), aes_vault: String::new(), amount: montant }]);
+        let etat = |c: &Blockchain| { let s = c.get_htlc_state(&hash); (s.swap.map(|w| w.htlc_hash), s.lock_timeout, s.locked_amount, s.settled, s.refunded) };
+
+        // Bloc 1 : le swap (et celui d'un AUTRE hash) ; bloc 2 : deux locks (le plus gros gagne) ; bloc 3 : le claim
+        chain.push_block(&block(1, vec![dex])).unwrap();
+        chain.push_block(&block(2, vec![lock(40), lock(60)])).unwrap();
+        chain.push_block(&block(3, vec![tx(TransactionType::HTLCClaim { secret }, vec![], vec![])])).unwrap();
+        assert_eq!(etat(&chain), (Some(hash.clone()), Some(160), 60, true, false));
+        assert_eq!(chain.get_htlc_state("autre").swap.map(|w| w.htlc_hash), Some("autre".to_string()));
+
+        // Version perdue (base d'avant "#ver") : reconstruction complète = index construit bloc par bloc
+        let x = chain.db.open_tree("htlc_journal").unwrap();
+        let instantane = |t: &sled::Tree| t.iter().filter_map(|r| r.ok()).collect::<Vec<_>>();
+        let complet = instantane(&x);
+        let j = chain.db.open_tree("l2_journal").unwrap();
+        j.remove(Blockchain::DERIVED_INDEX_VERSION_KEY).unwrap();
+        chain.sync_l2_journal();
+        assert_eq!(instantane(&x), complet);
+        assert!(j.get(Blockchain::DERIVED_INDEX_VERSION_KEY).unwrap().is_some());           // version réécrite
+        assert_eq!(etat(&chain), (Some(hash.clone()), Some(160), 60, true, false));
+
+        // Bascules : le claim part, puis les locks ; un refund rejoué à la place marque le remboursement
+        chain.truncate_to(2);
+        assert_eq!(etat(&chain), (Some(hash.clone()), Some(160), 60, false, false));
+        chain.truncate_to(1);
+        assert_eq!(etat(&chain), (Some(hash.clone()), None, 0, false, false));
+        chain.push_block(&block(2, vec![tx(TransactionType::HTLCRefund { hash: hash.clone() }, vec![], vec![])])).unwrap();
+        assert_eq!(etat(&chain), (Some(hash.clone()), None, 0, true, true));
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn index_supply_suit_la_chaine() {
+        let path = std::env::temp_dir().join(format!("wattcoin_index_supply_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        // Coinbase de `montant` (dans aes_vault, comme le vrai mineur) ; une TX qui paie `frais`
+        let cb = |n: u64, montant: u64| tx(TransactionType::Coinbase, vec![],
+            vec![TransactionOutput { stealth_address: "COINBASE_r".into(), kyber_capsule: format!("cb{}", n), aes_vault: montant.to_string(), amount: montant }]);
+        let paie = |n: u64, frais: u64| { let mut t = tx(TransactionType::Standard, vec![],
+            vec![TransactionOutput { stealth_address: "kyber.r".into(), kyber_capsule: format!("p{}", n), aes_vault: String::new(), amount: 1 }]); t.fee = frais; t };
+        // L'ancienne formule, bloc par bloc, sur NOTRE chaîne
+        let formule = |c: &Blockchain| (0..=c.current_height).filter_map(|i| c.get_block_by_height(i)).map(|b| {
+            let fees: u64 = b.transactions.iter().filter(|t| t.tx_type != TransactionType::Coinbase).map(|t| t.fee).sum();
+            b.transactions.iter().filter(|t| t.tx_type == TransactionType::Coinbase)
+                .map(|t| t.outputs.iter().filter_map(|o| o.aes_vault.parse::<u64>().ok()).sum::<u64>().saturating_sub(fees)).sum::<u64>()
+        }).sum::<u64>();
+
+        chain.push_block(&block(1, vec![cb(1, 100)])).unwrap();
+        chain.push_block(&block(2, vec![cb(2, 110), paie(2, 10)])).unwrap();   // la coinbase contient les frais : 100 émis
+        chain.push_block(&block(3, vec![cb(3, 100)])).unwrap();
+        assert_eq!(chain.get_total_supply(), 300);
+        assert_eq!(chain.get_total_supply(), formule(&chain));
+
+        // Version perdue : reconstruction complète = même offre
+        let sp = chain.db.open_tree("supply_index").unwrap();
+        let instantane = |t: &sled::Tree| t.iter().filter_map(|r| r.ok()).collect::<Vec<_>>();
+        let complet = instantane(&sp);
+        chain.db.open_tree("l2_journal").unwrap().remove(Blockchain::DERIVED_INDEX_VERSION_KEY).unwrap();
+        chain.sync_l2_journal();
+        assert_eq!(instantane(&sp), complet);
+
+        // Bascule : l'offre revient en arrière ; hauteur réécrite : l'offre suit le nouveau bloc
+        chain.truncate_to(1);
+        assert_eq!(chain.get_total_supply(), 100);
+        chain.push_block(&block(2, vec![cb(20, 50)])).unwrap();
+        chain.push_block(&block(2, vec![cb(21, 70)])).unwrap();
+        assert_eq!(chain.get_total_supply(), 170);
+        assert_eq!(chain.get_total_supply(), formule(&chain));
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    /// I-L : l'ANCIEN get_jackpot_info (partie L1), recopié tel quel : la référence du consensus
+    fn ancien_jackpot(chain: &Blockchain) -> (u64, Vec<(String, String)>) {
+        let mut tickets = Vec::new();
+        let mut pot = 0u64;
+        'block_loop: for result in chain.db.iter().rev() {
+            if let Ok((_, value)) = result {
+                if let Ok(block) = bincode::deserialize::<Block>(&value) {
+                    for tx in &block.transactions {
+                        if let TransactionType::HTLCLottery { player_pubkey, .. } = &tx.tx_type {
+                            if !tx.outputs.is_empty() { tickets.push((tx.outputs[0].kyber_capsule.clone(), player_pubkey.clone())); }
+                        }
+                        if tx.tx_type == TransactionType::Coinbase || matches!(tx.tx_type, TransactionType::HTLCLottery { .. } | TransactionType::L2Challenge { .. }) {
+                            for out in &tx.outputs {
+                                if out.stealth_address == "LOTTERY_RESERVE" { pot += out.aes_vault.parse::<u64>().unwrap_or(0); }
+                            }
+                        }
+                        if let TransactionType::LotteryPayout { .. } = &tx.tx_type { break 'block_loop; }
+                    }
+                }
+            }
+        }
+        tickets.sort_by(|a, b| a.0.cmp(&b.0));
+        (pot, tickets)
+    }
+
+    #[test]
+    fn index_loto_suit_la_chaine() {
+        let path = std::env::temp_dir().join(format!("wattcoin_index_loto_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let sortie = |addr: &str, id: &str, montant: u64| TransactionOutput { stealth_address: addr.into(), kyber_capsule: id.into(), aes_vault: montant.to_string(), amount: montant };
+        let cb = |n: u64, taxe: u64| tx(TransactionType::Coinbase, vec![],
+            vec![sortie("COINBASE_r", &format!("cb{}", n), 100), sortie("LOTTERY_RESERVE", &format!("taxe{}", n), taxe)]);
+        let ticket = |id: &str, joueur: &str| tx(TransactionType::HTLCLottery { target_block: 10, player_pubkey: joueur.into() }, vec![],
+            vec![sortie("LOTTERY_RESERVE", id, 5)]);
+        let defi = tx(TransactionType::L2Challenge { l2_name: "WNS".into(), l2_height: 1, proof: vec![], reporter: "kyber.r".into() }, vec![],
+            vec![sortie("kyber.r", "prime", 1), sortie("LOTTERY_RESERVE", "saisie", 99)]);
+        let payout = |h: u64| tx(TransactionType::LotteryPayout { target_block: h, winner_pubkey: "gagnant".into() }, vec![],
+            vec![sortie("JACKPOT_gagnant", &format!("JACKPOT_PAYOUT_{}", h), 1)]);
+        let meme = |c: &Blockchain| { let n = c.get_jackpot_info(0); assert_eq!(n, ancien_jackpot(c)); n };
+        let ids = |t: &[(String, String)]| t.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>();
+
+        // Tour 1 : taxe de coinbase, deux tickets, une caution saisie
+        chain.push_block(&block(1, vec![cb(1, 10), ticket("t_a", "A")])).unwrap();
+        chain.push_block(&block(2, vec![ticket("t_b", "B"), defi])).unwrap();
+        let (pot, t) = meme(&chain);
+        assert_eq!((pot, ids(&t)), (10 + 5 + 5 + 99, vec!["t_a".to_string(), "t_b".to_string()]));
+
+        // Tirage au milieu du bloc 3 : ce qui est AVANT le payout ouvre le tour 2, ce qui est APRÈS ne compte jamais
+        chain.push_block(&block(3, vec![cb(3, 20), ticket("t_c", "C"), payout(3), ticket("t_d", "D")])).unwrap();
+        let (pot, t) = meme(&chain);
+        assert_eq!((pot, ids(&t)), (20 + 5, vec!["t_c".to_string()]));
+        chain.push_block(&block(4, vec![ticket("t_e", "E")])).unwrap();
+        let (pot, t) = meme(&chain);
+        assert_eq!((pot, ids(&t)), (20 + 5 + 5, vec!["t_c".to_string(), "t_e".to_string()]));
+
+        // Version perdue : reconstruction complète = même index, même résultat
+        let lo = chain.db.open_tree("lottery_index").unwrap();
+        let instantane = |t: &sled::Tree| t.iter().filter_map(|r| r.ok()).collect::<Vec<_>>();
+        let complet = instantane(&lo);
+        chain.db.open_tree("l2_journal").unwrap().remove(Blockchain::DERIVED_INDEX_VERSION_KEY).unwrap();
+        chain.sync_l2_journal();
+        assert_eq!(instantane(&lo), complet);
+        meme(&chain);
+
+        // Bascule : le tirage disparaît, le tour 1 revient
+        chain.truncate_to(2);
+        let (pot, t) = meme(&chain);
+        assert_eq!((pot, ids(&t)), (119, vec!["t_a".to_string(), "t_b".to_string()]));
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
     fn le_noeud_tient_l_etat_final_du_l2() {
         let path = std::env::temp_dir().join(format!("wattcoin_etat_l2_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
@@ -4464,6 +4873,43 @@ mod l2_tests {
 
         // 4b-3a : l'entrée est désormais dépensée par #3 : la forcer encore contre #1 est refusé (rien qu'on puisse inclure)
         assert!(chain.check_force_tx(&f, 6, &mut HashSet::new()).unwrap_err().contains("déjà été dépensée"));
+
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn identifiant_inedit_contre_l_usurpation() {
+        let path = std::env::temp_dir().join(format!("wattcoin_id_inedit_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let mut chain = Blockchain::new(path.to_str().unwrap()).unwrap();
+        let g = chain.get_last_block().header;
+
+        // Alice possède l'UTXO "cb1" (coinbase du bloc 1)
+        let a = branche(&chain, &g, 1, 1, None);
+        chain.validate_and_add_external_block(a[0].clone(), 1).unwrap();
+
+        // Mallory recrée "cb1" : refusé. Un identifiant neuf passe, mais une seule fois par bloc ; jamais vide.
+        let sortie = |id: &str| tx(TransactionType::Standard, vec![],
+            vec![TransactionOutput { stealth_address: "kyber.mallory".into(), kyber_capsule: id.into(), aes_vault: String::new(), amount: 1 }]);
+        let mut ids = HashSet::new();
+        assert!(chain.check_new_outputs(&sortie("cb1"), &mut ids).unwrap_err().contains("existe déjà"));
+        assert!(chain.check_new_outputs(&sortie("GENESIS_KEY"), &mut ids).unwrap_err().contains("existe déjà"));
+        chain.check_new_outputs(&sortie("neuf"), &mut ids).unwrap();
+        assert!(chain.check_new_outputs(&sortie("neuf"), &mut ids).unwrap_err().contains("en double"));
+        assert!(chain.check_new_outputs(&sortie(""), &mut ids).unwrap_err().contains("sans identifiant"));
+
+        // Le consensus : un bloc dont la coinbase reprend "cb1" est refusé ; le même bloc avec "cb2" passe
+        let mut b = bloc_valide(&a[0].header, 2, 1, &chain.target);
+        b.transactions[0].outputs[0].kyber_capsule = "cb1".into();
+        b.header.tx_root = b.calculate_tx_root();
+        chain.index_header(&b.header);
+        let e = chain.validate_and_add_external_block(b.clone(), 2).unwrap_err();
+        assert!(e.contains("IDENTIFIANT"), "{}", e);
+        b.transactions[0].outputs[0].kyber_capsule = "cb2".into();
+        b.header.tx_root = b.calculate_tx_root();
+        chain.index_header(&b.header);
+        chain.validate_and_add_external_block(b, 2).unwrap();
 
         drop(chain);
         let _ = std::fs::remove_dir_all(&path);

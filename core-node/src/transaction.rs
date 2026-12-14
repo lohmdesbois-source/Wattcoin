@@ -391,6 +391,11 @@ impl Transaction {
         if self.outputs.iter().skip(unpeg_count).any(|o| o.kyber_capsule.starts_with("UNPEG_")) {
             return reject("identifiant UNPEG_ réservé aux retraits L2 → L1.");
         }
+        // L1-0a : identifiants SYSTÈME réservés aux créations monétaires du consensus. Sinon, avec la règle
+        // « identifiant inédit », un squatteur créerait d'avance COINBASE_CAPSULE_<h> et rendrait le bloc honnête h invalide.
+        if !is_consensus_mint && self.outputs.iter().any(|o| SYSTEM_ID_PREFIXES.iter().any(|p| o.kyber_capsule.starts_with(p))) {
+            return reject("identifiant de sortie réservé au système (coinbase, parts, taxe, jackpot, dépôt).");
+        }
 
         // 6. Validation de la Preuve de Secret (HTLC)
         if let TransactionType::HTLCClaim { secret } = &self.tx_type {
@@ -490,6 +495,10 @@ pub fn anchor_message(l2_name: &str, l2_height: u64, prev_root: &str, state_root
 }
 
 /// Identifiant (UTXO) du i-ème retrait de l'ancrage #l2_height : unique, car un maillon n'existe qu'une fois
+/// L1-0a : préfixes d'identifiants que seules les créations monétaires du consensus (Coinbase, MicroCoinbase, LotteryPayout) emploient
+pub const SYSTEM_ID_PREFIXES: [&str; 7] = ["COINBASE_CAPSULE_", "SHARE_CAPSULE_", "TAX_CAPSULE_", "JACKPOT_PAYOUT_",
+    "MICRO_COINBASE_", "L2_TAX_CAPSULE_", "DEPOSIT_"];
+
 pub fn unpeg_capsule(l2_name: &str, l2_height: u64, i: usize) -> String {
     format!("UNPEG_{}_{}_{}", l2_name, l2_height, i)
 }
@@ -756,5 +765,16 @@ mod owner_tests {
         let m = libre.hash_data();
         libre.owners[0].signature = Some(moi.sign(1, &m, |_| false, |_| true).unwrap());
         assert!(!force(&libre, vec![preuve.clone()]).is_valid());                                // identifiant non imposé : pas forçable
+    }
+
+    #[test]
+    fn identifiants_systeme_reserves() {
+        let addr = format!("kyberB64.{}", hex::encode([4u8; 32]));
+        let sortie = |id: &str| paid(TransactionType::Standard,
+            vec![TransactionOutput { stealth_address: addr.clone(), kyber_capsule: id.into(), aes_vault: String::new(), amount: 4 }], 1);
+        assert!(sortie("ma_capsule").is_valid());                                                // identifiant libre
+        for p in SYSTEM_ID_PREFIXES {
+            assert!(!sortie(&format!("{}1000", p)).is_valid(), "{} doit être réservé", p);       // squat refusé
+        }
     }
 }

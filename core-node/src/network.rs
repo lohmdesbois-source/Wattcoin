@@ -181,6 +181,9 @@ pub fn check_tx_admission(chain: &Blockchain, pool: &[Transaction], tx: &Transac
     chain.check_challenge_tx(tx, chain.current_height + 1, &mut std::collections::HashSet::new())?;
     // 10. PROPRIÉTÉ : chaque input appartient au signataire (même règle que le consensus)
     chain.check_ownership(tx)?;
+    // 11. IDENTIFIANT INÉDIT (L1-0b) : chaque sortie porte un identifiant jamais vu sur la chaîne (même règle que le consensus).
+    //     Deux TX de la mempool avec le même identifiant : la purge garde la plus ancienne, le mineur n'en met qu'une par bloc.
+    chain.check_new_outputs(tx, &mut std::collections::HashSet::new())?;
     Ok(())
 }
 
@@ -193,6 +196,7 @@ pub fn purge_mempool(chain: &Blockchain, pool: &mut Vec<Transaction>) {
     let mut htlc_reserved = std::collections::HashSet::new();
     let mut anchored = std::collections::HashSet::new();
     let mut challenged = std::collections::HashSet::new();
+    let mut output_ids = std::collections::HashSet::new(); // L1-0b
     let mut rounds = SHARE_ROUNDS.lock().unwrap();
     // Parts : on ne garde que le tour du bloc en cours (tip, incluses dans tip+1) et le suivant (tip+1)
     rounds.retain(|_, h| *h >= tip);
@@ -234,6 +238,8 @@ pub fn purge_mempool(chain: &Blockchain, pool: &mut Vec<Transaction>) {
             }
             _ => {}
         }
+        // 4 quater. IDENTIFIANT INÉDIT (L1-0b) : identifiant pris par un bloc, ou déjà réservé par une TX plus ancienne → dehors
+        if chain.check_new_outputs(tx, &mut output_ids).is_err() { return false; }
         // 5. UTXO / clé WOTS+ : minée, en conflit avec le bloc, ou déjà réservée par une TX plus ancienne
         let keys = tx_spent_keys(tx);
         let mut uniq: std::collections::HashSet<String> = std::collections::HashSet::new();
